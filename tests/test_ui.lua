@@ -16,8 +16,6 @@ local function W(name)
     function c:free() end
     return c
 end
-local Group = W("VerticalGroup")
-function Group:getSize() local h = 0; for _, c in ipairs(self) do h = h + (c.getSize and c:getSize().h or 0) end return { w = 100, h = h } end
 
 local UIManager = {}
 function UIManager:show(w) table.insert(SHOWN, w); if w.onShow then w:onShow() end end
@@ -27,18 +25,17 @@ function UIManager:scheduleIn(_, f) table.insert(QUEUE, f) end
 function UIManager:unschedule(f) for i = #QUEUE, 1, -1 do if QUEUE[i] == f then table.remove(QUEUE, i) end end end
 
 local settings = {}
-package.loaded["ffi/blitbuffer"] = { COLOR_WHITE = 0 }
+package.loaded["ffi/blitbuffer"] = setmetatable({}, { __index = function() return 0 end })
 package.loaded["ui/widget/buttondialog"] = W("ButtonDialog")
-package.loaded["ui/widget/buttontable"] = W("ButtonTable")
 package.loaded["ui/widget/confirmbox"] = W("ConfirmBox")
 package.loaded["ui/widget/infomessage"] = W("InfoMessage")
 package.loaded["ui/widget/container/inputcontainer"] = W("InputContainer")
 package.loaded["ui/widget/container/widgetcontainer"] = W("WidgetContainer")
-package.loaded["ui/widget/progresswidget"] = W("ProgressWidget")
-package.loaded["ui/widget/textboxwidget"] = W("TextBoxWidget")
+local TB = W("TextBoxWidget"); function TB:getLineHeight() return 20 end
+package.loaded["ui/widget/textboxwidget"] = TB
+package.loaded["ui/widget/textwidget"] = W("TextWidget")
+package.loaded["ui/gesturerange"] = W("GestureRange")
 package.loaded["ui/widget/titlebar"] = W("TitleBar")
-package.loaded["ui/widget/verticalgroup"] = Group
-package.loaded["ui/widget/verticalspan"] = W("VerticalSpan")
 package.loaded["ui/uimanager"] = UIManager
 package.loaded["ui/font"] = { getFace = function(_, n, s) return { n, s } end }
 package.loaded["ui/geometry"] = { new = function(_, t) return t end }
@@ -71,12 +68,10 @@ local screen = SHOWN[#SHOWN]
 assert(screen and screen.state, "screen shown")
 
 -- poll until the demo phone is connected and playing
-local function texts(w, out)
-    out = out or {}
-    if type(w) ~= "table" then return out end
-    if w.text then out[#out + 1] = w.text end
-    for _, c in ipairs(w) do texts(c, out) end
-    for _, row in ipairs(w.buttons or {}) do for _, b in ipairs(row) do out[#out + 1] = "[" .. b.text .. (b.enabled == false and " off" or "") .. "]" end end
+local function texts()
+    local out = {}
+    for _, t in ipairs(screen.texts or {}) do out[#out + 1] = t end
+    for _, h in ipairs(screen.hits or {}) do out[#out + 1] = "{" .. h.id .. "}" end
     return out
 end
 for _ = 1, 40 do
@@ -89,21 +84,27 @@ local all = table.concat(texts(screen), " | ")
 print(all)
 assert(all:find("Clair de lune", 1, true) and all:find("Claude Debussy", 1, true), "track shown")
 assert(all:find("Connected to Demo phone", 1, true), "who it's connected to")
-assert(all:find("[❚❚]", 1, true) and all:find("▶ Playing", 1, true), "pause button while playing")
+assert(all:find("[pause]", 1, true) and not all:find("PAUSED", 1, true), "pause button while playing")
+for _, id in ipairs({ "previous", "play_pause", "next", "volume_down", "volume_up" }) do
+    assert(all:find("{" .. id .. "}", 1, true), "button " .. id)
+end
 
 -- the buttons drive the player
-local function button(label)
-    local function find(w)
-        if type(w) ~= "table" then return end
-        for _, row in ipairs(w.buttons or {}) do for _, b in ipairs(row) do if b.text == label then return b end end end
-        for _, c in ipairs(w) do local r = find(c) if r then return r end end
+-- taps land on the drawn buttons
+local function tap(id)
+    for _, h in ipairs(screen.hits) do
+        if h.id == id then
+            screen:onTap(nil, { pos = { x = h.x + h.w / 2, y = h.y + h.h / 2 } })
+            local q = QUEUE; QUEUE = {}; for _, f in ipairs(q) do f() end  -- the flash, then the command
+            return
+        end
     end
-    return assert(find(screen), "button " .. label)
+    error("no button " .. id)
 end
-button("❚❚").callback()
+tap("play_pause")
 assert(screen.state.status == "paused", screen.state.status)
-assert(table.concat(texts(screen), "|"):find("[▶]", 1, true), "play button once paused")
-button("⏭").callback()
+assert(table.concat(texts(), "|"):find("[play]", 1, true) and table.concat(texts(), "|"):find("PAUSED", 1, true), "play button once paused")
+tap("next")
 for _ = 1, 20 do
     SLEEP(0.5)
     local q = QUEUE; QUEUE = {}; for _, f in ipairs(q) do f() end
@@ -120,7 +121,17 @@ for _, row in ipairs(menu.buttons) do labels[#labels + 1] = row[1].text end
 assert(table.concat(labels, "|"):find("Pair a device", 1, true) and table.concat(labels, "|"):find("Demo mode: off", 1, true))
 menu.buttons[1][1].callback() -- pair
 assert(screen.state.discoverable == true, "pairing mode")
-assert(screen:headline():find("Kindle Remote", 1, true))
+assert(table.concat(texts(), "|"):find("Kindle Remote", 1, true), "pairing banner")
+-- disconnected: the idle screen offers to reconnect to the phone it knows
+screen:send("disconnect")
+for _ = 1, 20 do
+    SLEEP(0.3)
+    local q = QUEUE; QUEUE = {}; for _, f in ipairs(q) do f() end
+    if screen.state.phase == "ready" then break end
+end
+all = table.concat(texts(), " | ")
+print(all)
+assert(all:find("Reconnect to Demo phone", 1, true) and all:find("{connect}", 1, true), "reconnect button")
 screen:onClose()
 assert(#QUEUE == 0, "polling stops when closed")
 -- a copy that lost files is caught before starting anything

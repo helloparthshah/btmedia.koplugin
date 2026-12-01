@@ -13,21 +13,19 @@ Bluetooth (audiobooks, VoiceView) is off; stopping it hands Bluetooth back.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local ButtonDialog = require("ui/widget/buttondialog")
-local ButtonTable = require("ui/widget/buttontable")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Device = require("device")
 local Font = require("ui/font")
 local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
-local ProgressWidget = require("ui/widget/progresswidget")
 local TextBoxWidget = require("ui/widget/textboxwidget")
+local TextWidget = require("ui/widget/textwidget")
 local TitleBar = require("ui/widget/titlebar")
 local UIManager = require("ui/uimanager")
-local VerticalGroup = require("ui/widget/verticalgroup")
-local VerticalSpan = require("ui/widget/verticalspan")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local ffi = require("ffi")
 local json = require("json")
@@ -81,19 +79,91 @@ end
 local function px(n) return Screen:scaleBySize(n) end
 
 local function clock(ms)
-    if not ms or ms <= 0 then return "–:––" end
+    if not ms or ms < 0 then return "–:––" end
     local s = math.floor(ms / 1000)
     return string.format("%d:%02d", math.floor(s / 60), s % 60)
 end
 
-local function text(str, width, face, bold, size)
-    return TextBoxWidget:new {
-        text = str ~= "" and str or " ",
-        width = width,
-        face = Font:getFace(face or "cfont", size),
-        bold = bold,
-        alignment = "center",
-    }
+-- drawing helpers -------------------------------------------------------------------------
+
+local BLACK, WHITE = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
+local INK_2, INK_3 = Blitbuffer.COLOR_GRAY_4, Blitbuffer.COLOR_GRAY_7   -- secondary, tertiary text
+local LINE, PALE = Blitbuffer.COLOR_LIGHT_GRAY, Blitbuffer.COLOR_GRAY_E
+
+--- One line of text, cut with "…" when too long.
+local function line(str, max_w, font, size, color)
+    return TextWidget:new { text = (str and str ~= "") and str or " ", face = Font:getFace(font, size),
+        max_width = max_w, fgcolor = color or BLACK }
+end
+
+--- Centred text over at most `lines` lines.
+local function para(str, width, font, size, color, lines, bg)
+    local args = { text = (str and str ~= "") and str or " ", width = width, face = Font:getFace(font, size),
+        alignment = "center", fgcolor = color or BLACK, bgcolor = bg or WHITE }
+    local w = TextBoxWidget:new(args)
+    if lines and w:getSize().h > lines * w:getLineHeight() + 1 then
+        w:free()
+        args.height = lines * w:getLineHeight()
+        args.height_overflow_show_ellipsis = true
+        w = TextBoxWidget:new(args)
+    end
+    return w
+end
+
+--- A triangle pointing right (or left), drawn as rows: e-ink friendly, no AA needed.
+local function triangle(bb, x, y, h, color, left)
+    local half = h / 2
+    local depth = math.floor(h * 0.86)
+    for r = 0, h - 1 do
+        local w = math.floor(depth * (1 - math.abs(r + 0.5 - half) / half) + 0.5)
+        if w > 0 then bb:paintRect(left and (x + depth - w) or x, y + r, w, 1, color) end
+    end
+    return depth
+end
+
+--- The transport glyphs, centred on (cx, cy), `s` tall.
+local GLYPH = {}
+function GLYPH.play(bb, cx, cy, s, c)
+    local d = math.floor(s * 0.86)
+    triangle(bb, cx - math.floor(d * 0.42), cy - math.floor(s / 2), s, c)
+end
+function GLYPH.pause(bb, cx, cy, s, c)
+    local bw, gap = math.floor(s * 0.3), math.floor(s * 0.26)
+    bb:paintRect(cx - gap / 2 - bw, cy - s / 2, bw, s, c)
+    bb:paintRect(cx + gap / 2, cy - s / 2, bw, s, c)
+end
+function GLYPH.next(bb, cx, cy, s, c)
+    local h = math.floor(s * 0.8)
+    local d = math.floor(h * 0.86)
+    local bar = math.max(2, math.floor(s * 0.14))
+    local x = cx - math.floor((d * 1.5 + bar) / 2)
+    triangle(bb, x, cy - h / 2, h, c)
+    triangle(bb, x + math.floor(d / 2), cy - h / 2, h, c)
+    bb:paintRect(x + math.floor(d * 1.5), cy - h / 2, bar, h, c)
+end
+function GLYPH.previous(bb, cx, cy, s, c)
+    local h = math.floor(s * 0.8)
+    local d = math.floor(h * 0.86)
+    local bar = math.max(2, math.floor(s * 0.14))
+    local x = cx - math.floor((d * 1.5 + bar) / 2)
+    bb:paintRect(x, cy - h / 2, bar, h, c)
+    triangle(bb, x + bar, cy - h / 2, h, c, true)
+    triangle(bb, x + bar + math.floor(d / 2), cy - h / 2, h, c, true)
+end
+
+--- A vinyl record: the "cover" (AVRCP gives no artwork). Grey when nothing plays.
+local function record(bb, cx, cy, r, letter_widget, active)
+    bb:paintCircle(cx, cy, r, active and BLACK or PALE)
+    local groove = active and Blitbuffer.COLOR_GRAY_5 or Blitbuffer.COLOR_GRAY_D
+    for k = 0, 4 do
+        bb:paintCircle(cx, cy, math.floor(r * (0.9 - k * 0.1)), groove, math.max(1, math.floor(r / 110)))
+    end
+    local label = math.floor(r * 0.36)
+    bb:paintCircle(cx, cy, label, active and WHITE or Blitbuffer.COLOR_GRAY_D)
+    if letter_widget then
+        local sz = letter_widget:getSize()
+        letter_widget:paintTo(bb, cx - math.floor(sz.w / 2), cy - math.floor(sz.h / 2))
+    end
 end
 
 -- the screen ----------------------------------------------------------------------------
@@ -106,105 +176,318 @@ local Remote = InputContainer:extend {
 function Remote:init()
     self.dimen = Geom:new { x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
     if Device:hasKeys() then self.key_events = { Close = { { Device.input.group.Back } } } end
+    self.ges_events = { Tap = { GestureRange:new { ges = "tap", range = self.dimen } } }
     self.state = { phase = "starting", message = "" }
     self:build()
 end
 
 --- What's shown, as a string: the screen only redraws when this changes
--- (the progress text moves every 15 s, not every poll).
+-- (the time moves on every 5 s, not every poll).
 function Remote:signature()
     local s = self.state
     return table.concat({ s.phase or "", s.message or "", tostring(s.discoverable), tostring(s.control),
-        s.status or "", s.title or "", s.artist or "", s.album or "",
+        s.status or "", s.title or "", s.artist or "", s.album or "", s.known or "",
         s.peer and (s.peer.name or s.peer.address) or "", tostring(s.volume),
-        tostring(math.floor((s.position_ms or 0) / 15000)), self.error or "" }, "|")
+        tostring(math.floor((s.position_ms or 0) / 5000)), self.error or "" }, "|")
 end
 
+function Remote:peerName()
+    local p = self.state.peer
+    return p and ((p.name or "") ~= "" and p.name or p.address) or nil
+end
+
+--- The big line and the small line when nothing is playing.
 function Remote:headline()
     local s = self.state
-    if self.error then return self.error end
-    if s.phase == "starting" then return _("Starting Bluetooth…") end
-    if s.phase == "error" then return s.message ~= "" and s.message or _("Bluetooth didn't start.") end
-    local pairing = _("Pairing: on your phone or PC, open Bluetooth and choose “Kindle Remote”.")
+    if self.error then return _("Bluetooth service stopped"), self.error end
+    if s.phase == "starting" then return _("Starting Bluetooth…"), _("This takes a few seconds.") end
+    if s.phase == "error" then return _("Bluetooth didn't start"), s.message ~= "" and s.message or nil end
     if s.phase == "connected" then
-        local who = s.peer and (s.peer.name ~= "" and s.peer.name or s.peer.address) or "?"
-        local line = _("Connected to ") .. who
-        if not s.control then line = line .. _(" · waiting for its player…") end
-        if s.discoverable then line = line .. "\n" .. pairing end
-        return line
+        return _("Connected to ") .. (self:peerName() or "?"),
+            s.message ~= "" and s.message or _("Start some music on it. The song shows up here.")
     end
-    if s.discoverable then return pairing end
-    if s.phase == "connecting" then return _("Reconnecting…") end
-    return _("Waiting for your phone or PC. Tap ☰ › Pair a device the first time.")
+    if s.phase == "connecting" then return _("Reconnecting…"), _("Make sure its Bluetooth is on.") end
+    if s.discoverable then return _("Ready to pair"), nil end
+    if (s.message or "") ~= "" then return _("Not connected"), s.message end
+    if s.known then return _("Not connected"), _("Connect from your phone or PC, or reconnect here.") end
+    return _("No device yet"), _("Pair your phone or PC once. After that it reconnects by itself.")
+end
+
+--- Remembers a text shown (for tests), returns it.
+function Remote:note(str)
+    if str and str ~= "" then table.insert(self.texts, str) end
+    return str
+end
+
+--- Adds something to draw: fn(bb, x, y) in screen coordinates.
+function Remote:draw(fn) table.insert(self.ops, fn) end
+
+--- Adds a text widget at (x, y).
+function Remote:put(widget, x, y)
+    table.insert(self.widgets, widget)
+    self:draw(function(bb, ox, oy) widget:paintTo(bb, ox + x, oy + y) end)
+    return widget:getSize()
+end
+
+--- Centres a text widget horizontally at y; returns its height.
+function Remote:putCentered(widget, y)
+    local sz = widget:getSize()
+    self:put(widget, math.floor((self.dimen.w - sz.w) / 2), y)
+    return sz.h
+end
+
+--- A tappable area.
+function Remote:hit(id, x, y, w, h, fn, enabled)
+    table.insert(self.hits, { id = id, x = x, y = y, w = w, h = h, fn = fn, enabled = enabled ~= false })
+end
+
+--- A pill button (filled = primary); returns its height.
+function Remote:pill(id, label, cx, y, w, filled, fn)
+    local h = math.floor(self.dimen.h * 0.058)
+    local x = cx - math.floor(w / 2)
+    local r = math.floor(h / 2)
+    local t = line(label, w - h, "cfont", 20, filled and WHITE or BLACK)
+    if filled then t.bgcolor = BLACK end
+    local tsz = t:getSize()
+    table.insert(self.widgets, t)
+    self:draw(function(bb, ox, oy)
+        if filled then
+            bb:paintRoundedRect(ox + x, oy + y, w, h, BLACK, r)
+        else
+            bb:paintBorder(ox + x, oy + y, w, h, px(2), BLACK, r)
+        end
+        t:paintTo(bb, ox + x + math.floor((w - tsz.w) / 2), oy + y + math.floor((h - tsz.h) / 2))
+    end)
+    self:hit(id, x, y, w, h, fn)
+    return h
+end
+
+--- A banner (rounded, grey) with a short text; returns its height.
+function Remote:banner(str, y)
+    local W = self.dimen.w
+    local bw = math.floor(W * 0.86)
+    local pad = px(14)
+    local t = para(str, bw - 2 * pad, "cfont", 17, BLACK, 3, PALE)
+    local h = t:getSize().h + 2 * pad
+    local x = math.floor((W - bw) / 2)
+    table.insert(self.widgets, t)
+    self:draw(function(bb, ox, oy)
+        bb:paintRoundedRect(ox + x, oy + y, bw, h, PALE, px(12))
+        t:paintTo(bb, ox + x + pad, oy + y + pad)
+    end)
+    return h
 end
 
 function Remote:build()
-    local w = self.dimen.w
-    local cw = math.floor(w * 0.9)
+    if self.widgets then for _, w in ipairs(self.widgets) do w:free() end end
+    self.widgets, self.ops, self.hits = {}, {}, {}
+    local W, H = self.dimen.w, self.dimen.h
     local s = self.state
     local bar = TitleBar:new {
-        width = w, fullscreen = true, align = "center", title = _("Media remote"),
-        with_bottom_line = true, left_icon = "appbar.menu",
+        width = W, fullscreen = true, align = "center", title = _("Media remote"),
+        with_bottom_line = false, left_icon = "appbar.menu",
         left_icon_tap_callback = function() self:menu() end,
         close_callback = function() self:onClose() end, show_parent = self,
     }
-    local body = VerticalGroup:new { align = "center" }
-    table.insert(body, VerticalSpan:new { width = px(12) })
-    table.insert(body, text(self:headline(), cw, "smallinfofont", true))
-    table.insert(body, VerticalSpan:new { width = px(30) })
-    local playing = s.phase == "connected" and s.control
-    if playing then
-        table.insert(body, text(s.title ~= "" and s.title or _("Nothing playing"), cw, "tfont", true, 30))
-        table.insert(body, VerticalSpan:new { width = px(10) })
-        table.insert(body, text(s.artist or "", cw, "cfont", false, 22))
-        if (s.album or "") ~= "" then table.insert(body, text(s.album, cw, "cfont", false, 18)) end
-        table.insert(body, VerticalSpan:new { width = px(24) })
-        if (s.duration_ms or 0) > 0 then
-            table.insert(body, ProgressWidget:new {
-                width = cw, height = px(14), percentage = math.min(1, (s.position_ms or 0) / s.duration_ms),
-                ticks = nil, last = nil,
-            })
-            table.insert(body, text(clock(s.position_ms) .. "  /  " .. clock(s.duration_ms), cw, "smallinfofont"))
-        end
-        table.insert(body, text(s.status == "playing" and _("▶ Playing") or s.status == "paused" and _("❚❚ Paused")
-            or s.status == "stopped" and _("■ Stopped") or "", cw, "smallinfofont", true))
+    self[1] = bar
+    local top = bar:getSize().h
+    local cw = math.floor(W * 0.84)
+    local playing = s.phase == "connected" and s.control and not self.error
+    self.texts = {}  -- what's on screen, for tests
+    local function note(str) return self:note(str) end
+
+    -- status: who we're connected to, or the pairing banner
+    local y = top + px(6)
+    if s.discoverable and not self.error then
+        y = y + self:banner(note(_("Pairing is on. On your phone or PC, open Bluetooth settings and choose “Kindle Remote”.")), y) + px(10)
     end
-    if (s.message or "") ~= "" and s.phase ~= "error" then
-        table.insert(body, VerticalSpan:new { width = px(10) })
-        table.insert(body, text(s.message, cw, "smallinfofont"))
+    if playing then
+        local who = line(note(_("Connected to ") .. (self:peerName() or "?")), cw, "cfont", 16, INK_2)
+        y = y + self:putCentered(who, y) + px(10)
     end
 
-    local enabled = playing
-    local controls = ButtonTable:new {
-        width = cw, show_parent = self,
-        buttons = {
-            {
-                { text = "⏮", enabled = enabled, callback = function() self:send("previous") end },
-                { text = s.status == "playing" and "❚❚" or "▶", enabled = enabled, callback = function() self:send("play_pause") end },
-                { text = "⏭", enabled = enabled, callback = function() self:send("next") end },
-            },
-            {
-                { text = _("Volume −"), enabled = enabled, callback = function() self:send("volume_down") end },
-                { text = _("Volume +"), enabled = enabled, callback = function() self:send("volume_up") end },
-            },
-        },
-    }
-    local used = bar:getSize().h + body:getSize().h + controls:getSize().h
-    self[1] = VerticalGroup:new { align = "center",
-        bar, body,
-        VerticalSpan:new { width = math.max(px(10), self.dimen.h - used - px(16)) },
-        controls,
-    }
+    if not playing then
+        self:buildIdle(y, cw)
+        self.shown = self:signature()
+        return
+    end
+
+    -- bottom up: volume, transport, time, progress, names; the record takes what's left
+    local margin = math.floor(H * 0.035)
+    local vol_h = math.floor(H * 0.058)
+    local vol_y = H - margin - vol_h
+    local R1 = math.floor(W * 0.085)      -- play/pause
+    local R2 = math.floor(W * 0.062)      -- previous / next
+    local row_cy = vol_y - math.floor(H * 0.045) - R1
+    local progress_y = row_cy - R1 - math.floor(H * 0.07)
+
+    local title = para(note(s.title ~= "" and s.title or _("Unknown song")), cw, "NotoSans-Bold.ttf", 27, BLACK, 2)
+    local artist = (s.artist or "") ~= "" and line(note(s.artist), cw, "cfont", 20, INK_2) or nil
+    local album = (s.album or "") ~= "" and line(note(s.album), cw, "cfont", 16, INK_3) or nil
+    local names_h = title:getSize().h + (artist and (px(6) + artist:getSize().h) or 0)
+        + (album and (px(2) + album:getSize().h) or 0)
+    local names_y = progress_y - math.floor(H * 0.035) - names_h
+
+    -- the record, centred in the space left
+    local space = names_y - y - math.floor(H * 0.03)
+    local r = math.floor(math.min(W * 0.31, space * 0.46))
+    local rcy = y + math.floor(space / 2)
+    local letter = (s.title or ""):match("[%w]") or "♪"
+    local letter_w = line(letter:upper(), r, "NotoSerif-Bold.ttf", math.max(12, math.floor(r * 0.55 / Screen:scaleBySize(1))), BLACK)
+    table.insert(self.widgets, letter_w)
+    self:draw(function(bb, ox, oy) record(bb, ox + math.floor(W / 2), oy + rcy, r, letter_w, true) end)
+
+    -- names
+    local ty = names_y
+    ty = ty + self:putCentered(title, ty)
+    if artist then ty = ty + px(6) + self:putCentered(artist, ty) end
+    if album then self:putCentered(album, ty + px(2)) end
+
+    -- progress: a thin line, filled up to now, with a dot
+    local pw = cw
+    local px0 = math.floor((W - pw) / 2)
+    local dur, pos = s.duration_ms or 0, s.position_ms or 0
+    local frac = dur > 0 and math.max(0, math.min(1, pos / dur)) or 0
+    local thick = math.max(2, px(3))
+    self:draw(function(bb, ox, oy)
+        bb:paintRect(ox + px0, oy + progress_y - math.floor(thick / 2), pw, thick, LINE)
+        if dur > 0 then
+            local fill = math.floor(pw * frac)
+            bb:paintRect(ox + px0, oy + progress_y - math.floor(thick / 2), fill, thick, BLACK)
+            bb:paintCircle(ox + px0 + fill, oy + progress_y, px(9), BLACK)
+        end
+    end)
+    local status = s.status == "paused" and _("Paused") or s.status == "stopped" and _("Stopped") or ""
+    local t_y = progress_y + px(16)
+    local left = line(dur > 0 and clock(pos) or "", pw / 3, "cfont", 15, INK_2)
+    local right = line(dur > 0 and clock(dur) or "", pw / 3, "cfont", 15, INK_2)
+    self:put(left, px0, t_y)
+    self:put(right, px0 + pw - right:getSize().w, t_y)
+    if status ~= "" then self:putCentered(line(note(status:upper()), pw / 3, "NotoSans-Bold.ttf", 14, INK_2), t_y) end
+
+    -- transport
+    local cx = math.floor(W / 2)
+    local gap = math.floor(W * 0.27)
+    local is_playing = s.status == "playing"
+    self:draw(function(bb, ox, oy)
+        local cy = oy + row_cy
+        bb:paintCircle(ox + cx - gap, cy, R2, BLACK, px(2))
+        GLYPH.previous(bb, ox + cx - gap, cy, math.floor(R2 * 0.7), BLACK)
+        bb:paintCircle(ox + cx, cy, R1, BLACK)
+        GLYPH[is_playing and "pause" or "play"](bb, ox + cx, cy, math.floor(R1 * 0.72), WHITE)
+        bb:paintCircle(ox + cx + gap, cy, R2, BLACK, px(2))
+        GLYPH.next(bb, ox + cx + gap, cy, math.floor(R2 * 0.7), BLACK)
+    end)
+    note(is_playing and "[pause]" or "[play]")
+    local function round(id, ccx, rad, cmd)
+        local pad = px(16)
+        self:hit(id, ccx - rad - pad, row_cy - rad - pad, 2 * (rad + pad), 2 * (rad + pad), function() self:send(cmd) end)
+    end
+    round("previous", cx - gap, R2, "previous")
+    round("play_pause", cx, R1, "play_pause")
+    round("next", cx + gap, R2, "next")
+
+    -- volume: one pill, − | Volume | +
+    local vw = math.floor(W * 0.62)
+    local vx = math.floor((W - vw) / 2)
+    local third = math.floor(vw / 3)
+    local vlabel = line(_("Volume"), third, "cfont", 17, INK_2)
+    local minus = line("−", third, "NotoSans-Bold.ttf", 26, BLACK)
+    local plus = line("+", third, "NotoSans-Bold.ttf", 26, BLACK)
+    for _, w in ipairs({ vlabel, minus, plus }) do table.insert(self.widgets, w) end
+    self:draw(function(bb, ox, oy)
+        local x0, y0 = ox + vx, oy + vol_y
+        bb:paintBorder(x0, y0, vw, vol_h, px(2), BLACK, math.floor(vol_h / 2))
+        local function at(w, i)
+            local sz = w:getSize()
+            w:paintTo(bb, x0 + i * third + math.floor((third - sz.w) / 2), y0 + math.floor((vol_h - sz.h) / 2))
+        end
+        at(minus, 0); at(vlabel, 1); at(plus, 2)
+    end)
+    self:hit("volume_down", vx, vol_y, third, vol_h, function() self:send("volume_down") end)
+    self:hit("volume_up", vx + vw - third, vol_y, third, vol_h, function() self:send("volume_up") end)
     self.shown = self:signature()
 end
 
+--- Not playing: a grey record, what's going on, and the next thing to do.
+function Remote:buildIdle(y, cw)
+    local W, H = self.dimen.w, self.dimen.h
+    local s = self.state
+    local big, small = self:headline()
+    local r = math.floor(W * 0.22)
+    local rcy = y + math.floor(H * 0.06) + r
+    self:draw(function(bb, ox, oy) record(bb, ox + math.floor(W / 2), oy + rcy, r, nil, false) end)
+    local ty = rcy + r + math.floor(H * 0.05)
+    ty = ty + self:putCentered(para(self:note(big), cw, "NotoSans-Bold.ttf", 26, BLACK, 2), ty)
+    if small then
+        ty = ty + px(10) + self:putCentered(para(self:note(small), cw, "cfont", 18, INK_2, 6), ty)
+    end
+
+    -- the buttons, from the bottom
+    local bw = math.floor(W * 0.66)
+    local cx = math.floor(W / 2)
+    local by = H - math.floor(H * 0.05)
+    local bh = math.floor(H * 0.058)
+    local function button(id, label, filled, fn)
+        by = by - bh
+        self:pill(id, self:note(label), cx, by, bw, filled, fn)
+        by = by - px(16)
+    end
+    if self.error or s.phase == "error" then
+        button("restart", _("Start again"), true, function() self:restart() end)
+        return
+    end
+    if s.phase == "starting" or s.phase == "connecting" then return end
+    if s.phase == "connected" then
+        button("disconnect", _("Disconnect"), false, function() self:send("disconnect") end)
+        return
+    end
+    if s.known then
+        button("pair", s.discoverable and _("Pairing… (2 min)") or _("Pair another device"), false,
+            function() self:send("pair") end)
+        button("connect", _("Reconnect to ") .. s.known, true, function() self:send("connect") end)
+    else
+        button("pair", s.discoverable and _("Pairing… (2 min)") or _("Pair a device"), not s.discoverable,
+            function() self:send("pair") end)
+    end
+end
+
 function Remote:paintTo(bb, x, y)
-    bb:paintRect(x, y, self.dimen.w, self.dimen.h, Blitbuffer.COLOR_WHITE)
+    bb:paintRect(x, y, self.dimen.w, self.dimen.h, WHITE)
     if self[1] then self[1]:paintTo(bb, x, y) end
+    for _, op in ipairs(self.ops) do op(bb, x, y) end
+    if self.pressed then
+        local h = self.pressed
+        bb:invertRect(x + h.x, y + h.y, h.w, h.h)
+    end
+end
+
+function Remote:onTap(_, ges)
+    local p = ges and ges.pos
+    if not p then return end
+    for _, h in ipairs(self.hits) do
+        if h.enabled and p.x >= h.x and p.x < h.x + h.w and p.y >= h.y and p.y < h.y + h.h then
+            self:press(h)
+            return true
+        end
+    end
+end
+
+--- Flashes the button (inverted), then does what it says.
+function Remote:press(h)
+    self.pressed = h
+    UIManager:setDirty(self, function() return "fast", Geom:new { x = h.x, y = h.y, w = h.w, h = h.h } end)
+    UIManager:scheduleIn(0.12, function()
+        self.pressed = nil
+        h.fn()
+        if not self.closed then self:refresh() end
+    end)
 end
 
 function Remote:refresh(full)
     if self.closed then return end
+    -- a new song: a full refresh clears e-ink ghosting
+    if self.last_title ~= self.state.title then full, self.last_title = full or self.last_title ~= nil, self.state.title end
     self:build()
     UIManager:setDirty(self, function() return full and "full" or "ui", self.dimen end)
 end
@@ -283,16 +566,18 @@ function Remote:menu()
                 UIManager:show(InfoMessage:new { text = _("On your phone or PC, forget “Kindle Remote” in Bluetooth settings, then ☰ › Pair a device again: it now shows up as ")
                     .. (on and _("headphones.") or _("a remote control.")) })
             end),
-            item(_("Start again"), function()
-                self.plugin:restartService()
-                self.state, self.error, self.fails = { phase = "starting", message = "" }, nil, 0
-                self:refresh(true)
-            end),
+            item(_("Start again"), function() self:restart() end),
             item(_("Stop Bluetooth and close"), function() self.plugin:stopService(); self:onClose() end),
             item(_("How it works"), function() UIManager:show(InfoMessage:new { text = self.plugin.help }) end),
         },
     }
     UIManager:show(dialog)
+end
+
+function Remote:restart()
+    self.plugin:restartService()
+    self.state, self.error, self.fails = { phase = "starting", message = "" }, nil, 0
+    self:refresh(true)
 end
 
 function Remote:onClose()

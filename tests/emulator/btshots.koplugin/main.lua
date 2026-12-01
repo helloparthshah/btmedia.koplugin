@@ -59,6 +59,19 @@ local STEPS = {
     function() local w = top(); if w ~= remote() then UIManager:close(w) end end,
     function() remote():send("pair") end,
     function() shot("pairing") end,
+    function() -- a real tap on play/pause (the hit area, the flash, the command)
+        local w = remote()
+        for _, h in ipairs(w.hits) do
+            if h.id == "play_pause" then
+                w:onTap(nil, { pos = { x = h.x + h.w / 2, y = h.y + h.h / 2 } })
+                UIManager:forceRePaint(); Screen:shot(OUT .. "/tap_flash.png")
+            end
+        end
+    end,
+    function() shot("tapped") end,
+    function() remote():send("disconnect") end,
+    function() end, function() end,
+    function() shot("disconnected") end,
     function() local p = plugin(); remote():onClose(); p:stopService() end,
     function() shot("closed") end,
 }

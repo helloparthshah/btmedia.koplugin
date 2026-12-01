@@ -129,6 +129,12 @@ class Service:
 
     # -- the plugin's commands ------------------------------------------------------
 
+    def snapshot(self) -> dict:
+        """The remote's state, plus the remembered device (for "Reconnect to …")."""
+        last = self.last()
+        known = (last.get("name") or last.get("address")) if last else None
+        return dict(self.remote.snapshot(), known=known)
+
     async def handle(self, msg: dict) -> dict:
         cmd = msg.get("cmd")
         r = self.remote
@@ -138,7 +144,7 @@ class Service:
         if r is None:
             return {"ok": False, "error": self.error or "Starting…", "state": {"phase": "error" if self.error else "starting", "message": self.error}}
         if cmd == "state":
-            return {"ok": True, "state": r.snapshot()}
+            return {"ok": True, "state": self.snapshot()}
         if cmd == "pair":
             await r.set_discoverable(True, 120)
         elif cmd == "connect":
@@ -160,8 +166,8 @@ class Service:
         else:
             err = await r.command(cmd or "")
             if err:
-                return {"ok": False, "error": err, "state": r.snapshot()}
-        return {"ok": True, "state": r.snapshot()}
+                return {"ok": False, "error": err, "state": self.snapshot()}
+        return {"ok": True, "state": self.snapshot()}
 
     async def client(self, reader, writer) -> None:
         try:

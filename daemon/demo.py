@@ -7,6 +7,7 @@ by the tests.
 from __future__ import annotations
 
 import asyncio
+import time
 
 from bumble import avc, avrcp, hci, hid
 from bumble.controller import Controller
@@ -71,6 +72,14 @@ class PhoneProtocol(avrcp.Protocol):
                                      avrcp.GetElementAttributesResponse(attrs))
             self.receive_command_state = None  # as Bumble's own handler does
             return
+        if isinstance(command, avrcp.GetPlayStatusCommand):  # Bumble's has no position
+            label = self.receive_command_state.transaction_label
+            self.send_avrcp_response(label, avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
+                                     avrcp.GetPlayStatusResponse(
+                                         song_length=self.phone.track[3], song_position=self.phone.position(),
+                                         play_status=avrcp.PlayStatus.PLAYING if self.phone.playing else avrcp.PlayStatus.PAUSED))
+            self.receive_command_state = None
+            return
         super()._on_command_pdu(pdu_id, pdu)
 
 
@@ -85,6 +94,11 @@ class Phone:
         self.index = 0
         self.playing = True
         self.keys: list[str] = []
+        self.offset, self.since = 83000, time.time()  # into the track
+
+    def position(self) -> int:
+        ms = self.offset + (int((time.time() - self.since) * 1000) if self.playing else 0)
+        return min(ms, self.track[3])
 
     @property
     def track(self):
@@ -111,9 +125,11 @@ class Phone:
     def on_key(self, key) -> None:
         self.keys.append(key.name)
         if key in (KEY.PLAY, KEY.PAUSE):
+            self.offset, self.since = self.position(), time.time()
             self.playing = key == KEY.PLAY
             self.avrcp.notify_playback_status_changed(
                 avrcp.PlayStatus.PLAYING if self.playing else avrcp.PlayStatus.PAUSED)
         elif key in (KEY.FORWARD, KEY.BACKWARD):
             self.index += 1 if key == KEY.FORWARD else -1
+            self.offset, self.since = 0, time.time()
             self.avrcp.notify_track_changed(self.index)
