@@ -294,6 +294,9 @@ def main() -> int:
     if args.log:
         handlers = [logging.FileHandler(args.log, mode="w")]
     logging.basicConfig(level=logging.INFO, handlers=handlers, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # Bumble logs events it doesn't use (e.g. the phone's power-saving modes) as
+    # warnings: noise, not problems
+    logging.getLogger("bumble.host").setLevel(logging.ERROR)
     return asyncio.run(Service(args).run())
 
 

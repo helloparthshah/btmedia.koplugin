@@ -115,8 +115,10 @@ class Chip:
 
     def give_back(self) -> None:
         """Starts Amazon's Bluetooth services again (only those we stopped)."""
-        # in the original order: btmanagerd first ("already running" is fine)
+        # in the original order: btmanagerd first
         for job in [j for j in STOCK_JOBS if j in self.stopped]:
+            if job_running(job):  # btmanagerd starts acsbtfd itself
+                continue
             log.info("starting %s", job)
             code, out = run([INITCTL, "start", job])
             if code != 0:
