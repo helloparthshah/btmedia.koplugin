@@ -27,6 +27,7 @@ class Tcp:
         self.s = None
         self.f = None
         self.timeout = 1
+        self.buf = ""
 
     def settimeout(self, t):
         self.timeout = t
@@ -44,9 +45,27 @@ class Tcp:
         self.f.flush()
         return len(data)
 
-    def receive(self, pattern):
+    def receive(self, pattern, prefix=None):
+        """A line, like LuaSocket: with timeout 0, (None, "timeout", partial)
+        when no whole line has arrived yet."""
+        prefix = prefix or ""
+        if self.timeout == 0:
+            self.s.setblocking(False)
+            try:
+                while "\n" not in self.buf:
+                    chunk = self.s.recv(65536)
+                    if not chunk:
+                        return None, "closed", prefix + self.buf
+                    self.buf += chunk.decode()
+            except BlockingIOError:
+                partial, self.buf = self.buf, ""
+                return None, "timeout", prefix + partial
+            finally:
+                self.s.setblocking(True)
+            line, self.buf = self.buf.split("\n", 1)
+            return prefix + line
         line = self.f.readline()
-        return line.rstrip("\n") if line else (None, "closed")
+        return prefix + line.rstrip("\n") if line else (None, "closed")
 
     def close(self):
         if self.s:
@@ -70,7 +89,7 @@ def main():
                               " return { settimeout = function(_, x) t.settimeout(x) end,"
                               " connect = function(_, h, p) return t.connect(h, p) end,"
                               " send = function(_, d) return t.send(d) end,"
-                              " receive = function(_, p) return t.receive(p) end,"
+                              " receive = function(_, p, pre) return t.receive(p, pre) end,"
                               " close = function() t.close() end } end } end")
         g.SOCKET = tcp_factory(Tcp)
         g.SLEEP = time.sleep

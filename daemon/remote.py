@@ -408,11 +408,11 @@ class MediaRemote:
             return status
         now = time.time()
         last, self.last_position = self.last_position, (position, now)
-        if last is None or now - last[1] < 1.0:
+        if last is None or now - last[1] < 0.7:
             # too soon to tell: keep what we showed
             return self.state["status"] if self.state["status"] != "unknown" else status
         moved = position - last[0]
-        return "playing" if moved >= 500 else status
+        return "playing" if moved >= 300 else status
 
     async def _watch_status(self, ready: asyncio.Event) -> None:
         try:
@@ -437,11 +437,18 @@ class MediaRemote:
 
     async def _poll_position(self) -> None:
         """Some players never send position updates: ask now and then."""
+        n = 0
         while self.avrcp_started:
-            # as a plain remote the position is how we know it's playing
-            await asyncio.sleep(10 if self.audio else 3)
+            # (as a plain remote the position is how we know it's playing)
+            await asyncio.sleep(5 if self.audio else 1)
+            n += 1
             if self.state["status"] == "playing" or not self.audio:
+                before = (self.state["duration_ms"], self.state["position_ms"])
                 await self._read_play_status()
+                length, pos = self.state["duration_ms"], self.state["position_ms"]
+                # a new song without a notification: another length, or back to the start
+                if n % 10 == 0 or length != before[0] or pos < before[1] - 3000:
+                    await self._refresh()
                 self.changed()
 
     async def press(self, key) -> None:

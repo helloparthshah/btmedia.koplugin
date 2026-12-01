@@ -94,7 +94,7 @@ class PhoneProtocol(avrcp.Protocol):
             label = self.receive_command_state.transaction_label
             d = self.delegate
             self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
-                                     avrcp.GetPlayStatusResponse(song_length=301000, song_position=d.now(),
+                                     avrcp.GetPlayStatusResponse(song_length=int(self.track["ms"]), song_position=d.now(),
                                                                  play_status=d.reported()))
             self.receive_command_state = None
             return
@@ -203,6 +203,16 @@ async def main(audio):
             assert await remote.command(k) == ""
         await wait_for(lambda: all("HID " + k in delegate.keys for k in ("next", "previous", "volume_up")), "HID keys")
         assert not [k for k in delegate.keys if not k.startswith("HID")], "no AVRCP keys (Android ignores them)"
+        # changes on the phone with no notification at all are still seen quickly
+        PhoneProtocol.track = {"title": "Spiegel im Spiegel", "artist": "Pärt", "album": "", "ms": "562000"}
+        delegate.set_playing(True); delegate.position, delegate.since = 0, time.time()
+        t0 = time.time()
+        await wait_for(lambda: remote.state["title"] == "Spiegel im Spiegel", "silent song change", 4)
+        delegate.set_playing(False)
+        await wait_for(lambda: remote.state["status"] == "paused", "silent pause", 4)
+        print("  silent song change + pause seen in %.1f s" % (time.time() - t0))
+        delegate.set_playing(True)
+        await wait_for(lambda: remote.state["status"] == "playing", "silent play", 4)
 
     # the phone changes track and pauses: the Kindle follows
     PhoneProtocol.track = {"title": "Gymnopédie No. 1", "artist": "Satie", "album": "", "ms": "185000"}

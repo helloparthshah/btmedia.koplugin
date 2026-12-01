@@ -181,14 +181,14 @@ function Remote:init()
     self:build()
 end
 
---- What's shown, as a string: the screen only redraws when this changes
--- (the time moves on every 5 s, not every poll).
+--- What's shown, as a string: the screen redraws when this changes (the
+-- time moving on only redraws the progress line, see Remote:tick).
 function Remote:signature()
     local s = self.state
     return table.concat({ s.phase or "", s.message or "", tostring(s.discoverable), tostring(s.control),
         s.status or "", s.title or "", s.artist or "", s.album or "", s.known or "",
         s.peer and (s.peer.name or s.peer.address) or "", tostring(s.volume),
-        tostring(math.floor((s.position_ms or 0) / 5000)), self.error or "" }, "|")
+        tostring(s.duration_ms), self.error or "" }, "|")
 end
 
 function Remote:peerName()
@@ -290,6 +290,7 @@ function Remote:build()
         close_callback = function() self:onClose() end, show_parent = self,
     }
     self[1] = bar
+    self.progress_rect = nil
     local top = bar:getSize().h
     local cw = math.floor(W * 0.84)
     local playing = s.phase == "connected" and s.control and not self.error
@@ -346,7 +347,7 @@ function Remote:build()
     -- progress: a thin line, filled up to now, with a dot
     local pw = cw
     local px0 = math.floor((W - pw) / 2)
-    local dur, pos = s.duration_ms or 0, s.position_ms or 0
+    local dur, pos = s.duration_ms or 0, self:position()
     local frac = dur > 0 and math.max(0, math.min(1, pos / dur)) or 0
     local thick = math.max(2, px(3))
     self:draw(function(bb, ox, oy)
@@ -364,6 +365,9 @@ function Remote:build()
     self:put(left, px0, t_y)
     self:put(right, px0 + pw - right:getSize().w, t_y)
     if status ~= "" then self:putCentered(line(note(status:upper()), pw / 3, "NotoSans-Bold.ttf", 14, INK_2), t_y) end
+    -- what a new second redraws (a quick e-ink update of just this strip)
+    self.progress_rect = Geom:new { x = 0, y = progress_y - px(14), w = W, h = t_y + left:getSize().h - progress_y + px(16) }
+    self.shown_second = math.floor(pos / 1000)
 
     -- transport
     local cx = math.floor(W / 2)
@@ -498,27 +502,108 @@ function Remote:onShow()
     return true
 end
 
---- Asks the service for its state every 2 s while the screen is open.
+local function now()
+    local ok, t = pcall(require, "ui/time")
+    if ok and t and t.now then return t.to_s(t.now()) end
+    return os.time()
+end
+
+--- Where the song is now: the last position heard of, moved on while playing.
+function Remote:position()
+    local s = self.state
+    local pos = s.position_ms or 0
+    if s.status == "playing" and self.received_at then
+        pos = pos + math.floor((now() - self.received_at) * 1000)
+        if (s.duration_ms or 0) > 0 then pos = math.min(pos, s.duration_ms) end
+    end
+    return pos
+end
+
+function Remote:setState(state)
+    self.state = state
+    self.received_at = now()
+    self.error, self.fails = nil, 0
+end
+
+--- Reads whatever the service has pushed on the watch connection (never waits).
+function Remote:readWatch()
+    local c = self.watch
+    local got = false
+    while c do
+        local line, err, partial = c:receive("*l", self.partial)
+        if line then
+            self.partial = nil
+            local ok, reply = pcall(json.decode, line)
+            if ok and type(reply) == "table" then
+                reply = clean(reply)
+                if reply.state then self:setState(reply.state); got = true end
+            end
+        elseif err == "timeout" then
+            self.partial = partial ~= "" and partial or nil
+            break
+        else
+            self:closeWatch()
+            break
+        end
+    end
+    return got
+end
+
+function Remote:closeWatch()
+    if self.watch then self.watch:close() end
+    self.watch, self.partial, self.heard_at = nil, nil, nil
+end
+
+function Remote:openWatch()
+    local c = socket.tcp()
+    c:settimeout(0.5)
+    local ok, err = c:connect("127.0.0.1", PORT)
+    if not ok then
+        c:close()
+        return nil, err
+    end
+    c:send(json.encode { cmd = "watch" } .. "\n")
+    c:settimeout(0)
+    self.watch, self.partial, self.heard_at = c, nil, now()
+    return true
+end
+
+--- While the screen is open: the service pushes each change over one
+-- connection (the "watch"); this looks for it twice a second.
 function Remote:poll()
     if self.closed then return end
-    local reply, err = Service.call("state")
-    if reply and reply.state then
-        self.state = reply.state
-        self.error = nil
-        self.fails = 0
-    else
-        self.fails = (self.fails or 0) + 1
-        -- the service takes a few seconds to start; complain after ~20 s
-        if self.fails > 10 then
-            local why = self.plugin:lastError()
-            self.error = _("The Bluetooth service isn't running. ☰ › Start again.")
-                .. (why and ("\n\n" .. why) or "")
+    if not self.watch then
+        local ok, err = self:openWatch()
+        if not ok then
+            self.fails = (self.fails or 0) + 1
+            -- the service takes a few seconds to start; complain after ~20 s
+            if self.fails > 20 then
+                local why = self.plugin:lastError()
+                self.error = _("The Bluetooth service isn't running. ☰ › Start again.")
+                    .. (why and ("\n\n" .. why) or "")
+            end
+            logger.dbg("btmedia: watch:", err)
         end
-        logger.dbg("btmedia: state:", err)
     end
-    if self:signature() ~= self.shown then self:refresh() end
+    if self:readWatch() then
+        self.heard_at = now()
+    elseif self.watch and now() - (self.heard_at or 0) > 12 then
+        self:closeWatch()  -- it sends at least every 5 s: start over
+    end
+    self:tick()
     self.poller = function() self:poll() end
-    UIManager:scheduleIn(2, self.poller)
+    UIManager:scheduleIn(self.watch and 0.5 or 1, self.poller)
+end
+
+--- Redraws what changed: everything, or (a new second) only the progress strip.
+function Remote:tick()
+    if self:signature() ~= self.shown then
+        self:refresh()
+    elseif self.progress_rect and math.floor(self:position() / 1000) ~= self.shown_second then
+        local rect = self.progress_rect
+        self:build()
+        UIManager:setDirty(self, function() return "fast", rect end)
+    end
 end
 
 function Remote:send(cmd)
@@ -527,7 +612,7 @@ function Remote:send(cmd)
         UIManager:show(InfoMessage:new { text = _("Couldn't reach the Bluetooth service: ") .. tostring(err), timeout = 3 })
         return
     end
-    if reply.state then self.state = reply.state end
+    if reply.state then self:setState(reply.state) end
     if reply.ok == false and reply.error then
         UIManager:show(InfoMessage:new { text = reply.error, timeout = 3 })
     end
@@ -584,6 +669,7 @@ function Remote:onClose()
     if self.closed then return true end
     self.closed = true
     if self.poller then UIManager:unschedule(self.poller) end
+    self:closeWatch()
     UIManager:close(self)
     UIManager:setDirty("all", "full")
     return true

@@ -105,12 +105,17 @@ tap("play_pause")
 assert(screen.state.status == "paused", screen.state.status)
 assert(table.concat(texts(), "|"):find("[play]", 1, true) and table.concat(texts(), "|"):find("PAUSED", 1, true), "play button once paused")
 tap("next")
-for _ = 1, 20 do
-    SLEEP(0.5)
+-- the new song arrives over the watch connection, within about a second
+local waited = 0
+for _ = 1, 40 do
+    SLEEP(0.1); waited = waited + 0.1
     local q = QUEUE; QUEUE = {}; for _, f in ipairs(q) do f() end
     if screen.state.title == "Gymnopédie No. 1" then break end
 end
 assert(screen.state.title == "Gymnopédie No. 1", "next track: " .. tostring(screen.state.title))
+print(string.format("new song shown after %.1f s", waited))
+assert(waited < 2.5, "pushed, not polled")
+assert(screen.watch, "watch connection open")
 
 -- the menu, then closing stops polling
 screen:menu()
@@ -134,6 +139,7 @@ print(all)
 assert(all:find("Reconnect to Demo phone", 1, true) and all:find("{connect}", 1, true), "reconnect button")
 screen:onClose()
 assert(#QUEUE == 0, "polling stops when closed")
+assert(screen.watch == nil, "watch connection closed")
 -- a copy that lost files is caught before starting anything
 local tmp = os.tmpname(); os.remove(tmp); os.execute("mkdir -p " .. tmp .. "/daemon")
 local fh = io.open(tmp .. "/daemon/a.py", "w"); fh:write("12345"); fh:close()

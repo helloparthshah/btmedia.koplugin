@@ -1,0 +1,21 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Bumble and LuaJIT for Python
+        run: pip install "bumble==0.0.236" lupa
+      - name: Bluetooth logic against an emulated phone
+        run: python tests/test_remote.py
+      - name: The screen against the service in demo mode
+        run: python tests/run_lua.py tests/test_ui.lua

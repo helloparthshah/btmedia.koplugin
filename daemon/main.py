@@ -12,6 +12,8 @@ It owns the Bluetooth chip while it runs and answers the plugin on
   -> {"cmd": "disconnect"}
   -> {"cmd": "forget"}           forget the paired device(s)
   -> {"cmd": "quit"}             stop and give Bluetooth back to the Kindle
+  -> {"cmd": "watch"}            <- a state reply now, on every change and
+                                    every 5 s, until the plugin hangs up
 
 It exits by itself (giving Bluetooth back) if KOReader's process goes away.
 `--demo` swaps the Kindle's chip for an emulated phone (no hardware needed).
@@ -46,6 +48,7 @@ class Service:
         self.transport = None
         self.stopping = asyncio.Event()
         self.error = ""
+        self.changed = asyncio.Event()  # set (and replaced) on every state change
 
     # -- remembering the last device ----------------------------------------------
 
@@ -62,6 +65,11 @@ class Service:
 
     def last_device(self) -> str | None:
         return self.last().get("address")
+
+    def on_change(self, state: dict) -> None:
+        self.remember(state)
+        event, self.changed = self.changed, asyncio.Event()
+        event.set()
 
     def remember(self, state: dict) -> None:
         """Saves the connected device (and its name once known)."""
@@ -100,7 +108,7 @@ class Service:
 
     async def start_bluetooth(self) -> None:
         device = await self.open_device()
-        self.remote = R.MediaRemote(device, on_change=self.remember, audio=self.args.audio)
+        self.remote = R.MediaRemote(device, on_change=self.on_change, audio=self.args.audio)
         self.remote.configure()
         await asyncio.wait_for(device.power_on(), 20)
         await self.remote.start()
@@ -169,11 +177,28 @@ class Service:
                 return {"ok": False, "error": err, "state": self.snapshot()}
         return {"ok": True, "state": self.snapshot()}
 
+    async def watch(self, writer) -> None:
+        """Streams the state to the plugin: now, on each change, every 5 s."""
+        while not self.stopping.is_set():
+            event = self.changed
+            reply = await self.handle({"cmd": "state"})
+            writer.write((json.dumps(reply) + "\n").encode())
+            await writer.drain()
+            try:
+                await asyncio.wait_for(event.wait(), 5)
+                await asyncio.sleep(0.1)  # one update for a burst of changes
+            except asyncio.TimeoutError:
+                pass
+
     async def client(self, reader, writer) -> None:
         try:
             while line := await reader.readline():
+                msg = json.loads(line)
+                if msg.get("cmd") == "watch":
+                    await self.watch(writer)
+                    return
                 try:
-                    reply = await self.handle(json.loads(line))
+                    reply = await self.handle(msg)
                 except Exception as e:  # noqa: BLE001
                     log.exception("command failed")
                     reply = {"ok": False, "error": str(e)}

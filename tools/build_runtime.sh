@@ -29,8 +29,10 @@ R="$WORK/root"
 DP="$R/usr/lib/python3/dist-packages"
 mkdir -p "$DP"
 pip install -q --target "$DP" --no-deps --only-binary=:all: --platform manylinux_2_31_armv7l \
-  --python-version 3.12 --implementation cp cryptography
-pip install -q --target "$DP" --no-deps bumble "cffi==1.16.0" pycparser pyee typing_extensions platformdirs
+  --python-version 3.12 --implementation cp "cryptography==50.0.2"
+# the versions tested on the Kindle
+pip install -q --target "$DP" --no-deps "bumble==0.0.236" "cffi==1.16.0" "pycparser==3.12" "pyee==16.1.0" \
+  "typing_extensions==4.16.0" "platformdirs==4.14.9"
 find "$DP" -name "*x86_64*" -delete    # pip's host copy of _cffi_backend
 cp "$R"/usr/lib/python3/dist-packages/_cffi_backend.cpython-312-arm-linux-gnueabihf.so "$DP"/ 2>/dev/null || true
 
