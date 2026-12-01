@@ -9,7 +9,7 @@
     {
       "id": "btmedia",
       "name": "Media remote",
-      "version": "1.0.2",
+      "version": "1.1.0",
       "description": "Control music on your phone or PC from the Kindle over Bluetooth: play/pause, next, previous and volume, with the song, artist, album and progress on screen. No app needed on the phone; the sound stays where it is. Bundles its own Bluetooth stack (Google Bumble on Python). Tested on the Kindle Paperwhite 6 (2024) with Android.",
       "author": "helloparthshah",
       "category": "utility",
@@ -18,11 +18,11 @@
         "koreader"
       ],
       "dependencies": [],
-      "size": "27604099",
+      "size": "27604194",
       "source": "https://github.com/helloparthshah/btmedia.koplugin",
       "source_asset": "btmedia.koplugin.zip",
       "source_type": "release",
-      "published_at": "2026-12-01T12:44:58Z",
+      "published_at": "2026-12-01T13:01:58Z",
       "readme_url": "https://raw.githubusercontent.com/helloparthshah/btmedia.koplugin/main/README.md",
       "versions_url": "https://raw.githubusercontent.com/helloparthshah/btmedia.koplugin/main/zenpm/versions.json"
     }
