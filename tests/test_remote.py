@@ -141,6 +141,10 @@ async def main(audio):
     await remote.start()
     assert remote.state["phase"] == "ready"
     assert kindle.class_of_device == (R.CLASS_OF_DEVICE if audio else R.REMOTE_CLASS_OF_DEVICE)
+    # no ERTM on offer (Windows would ask for it on AVRCP; Bumble's channels can't)
+    from bumble import l2cap
+    assert l2cap.L2CAP_Information_Request.ExtendedFeatures.ENHANCED_RETRANSMISSION_MODE \
+        not in kindle.l2cap_channel_manager.extended_features
     has_sink = R.A2DP_SINK_HANDLE in kindle.sdp_service_records
     assert has_sink == audio, "an audio sink only when acting as headphones"
 

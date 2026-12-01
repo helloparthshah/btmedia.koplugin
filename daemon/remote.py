@@ -20,7 +20,7 @@ import asyncio
 import logging
 import time
 
-from bumble import a2dp, avc, avdtp, avrcp, core, hci, pairing
+from bumble import a2dp, avc, avdtp, avrcp, core, hci, l2cap, pairing
 from bumble.device import Connection, Device
 
 from hidkeys import HID_HANDLE, MediaKeys, sdp_record as hid_sdp_record
@@ -187,6 +187,11 @@ class MediaRemote:
         d.classic_ssp_enabled = True
         d.classic_sc_enabled = True
         d.class_of_device = CLASS_OF_DEVICE if self.audio else REMOTE_CLASS_OF_DEVICE
+        # Bumble advertises "enhanced retransmission" L2CAP by default but its
+        # channels only take the basic mode: Windows then asks for it on AVRCP
+        # and Bumble drops the channel ("mode mismatch"). Offer basic only.
+        F = l2cap.L2CAP_Information_Request.ExtendedFeatures
+        d.l2cap_channel_manager.extended_features = {F.FIXED_CHANNELS}
         d.sdp_service_records = sdp_records(self.audio)
         d.pairing_config_factory = lambda connection: pairing.PairingConfig(
             sc=True, mitm=False, bonding=True, delegate=PairingWindow(self)
