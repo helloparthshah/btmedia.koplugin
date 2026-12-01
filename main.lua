@@ -273,6 +273,16 @@ function Remote:menu()
                 self.state = { phase = "starting", message = "" }
                 self:refresh(true)
             end),
+            item(self.plugin:audio() and _("Show as headphones: on (sound may switch to the Kindle)")
+                or _("Show as headphones: off (no sound switching)"), function()
+                local on = not self.plugin:audio()
+                self.plugin:setAudio(on)
+                self.plugin:restartService()
+                self.state = { phase = "starting", message = "" }
+                self:refresh(true)
+                UIManager:show(InfoMessage:new { text = _("On your phone or PC, forget “Kindle Remote” in Bluetooth settings, then ☰ › Pair a device again: it now shows up as ")
+                    .. (on and _("headphones.") or _("a remote control.")) })
+            end),
             item(_("Start again"), function()
                 self.plugin:restartService()
                 self.state, self.error, self.fails = { phase = "starting", message = "" }, nil, 0
@@ -303,7 +313,7 @@ local MediaRemote = WidgetContainer:extend {
 
 First time: tap ☰ › Pair a device, then on your phone or PC open Bluetooth settings and choose “Kindle Remote”. After that the Kindle reconnects by itself when you open Media remote.
 
-Your phone or PC sees the Kindle as headphones and may send its sound to it: switch the sound output back to your speakers or phone if it goes quiet. The Kindle never plays audio.
+Your phone or PC sees the Kindle as a Bluetooth remote control. If the buttons or song info don't work with your device, try ☰ › Show as headphones: then it pairs as headphones instead, which more devices accept, but the phone may move its sound to the Kindle when you press a button (the Kindle never plays it). After switching, forget “Kindle Remote” on the phone and pair again.
 
 While Media remote's Bluetooth is on, the Kindle's own Bluetooth (audiobooks, VoiceView) is off. ☰ › Stop Bluetooth and close gives it back. It also stops by itself when KOReader quits.
 
@@ -317,6 +327,15 @@ end
 
 function MediaRemote:demo() return self.settings:isTrue("demo") end
 
+--- Also act as headphones (A2DP)? Off by default: Android moves its sound to
+-- headphones whenever they send a key.
+function MediaRemote:audio() return self.settings:isTrue("audio") end
+
+function MediaRemote:setAudio(on)
+    self.settings:saveSetting("audio", on)
+    self.settings:flush()
+end
+
 function MediaRemote:setDemo(on)
     self.settings:saveSetting("demo", on)
     self.settings:flush()
@@ -324,6 +343,7 @@ end
 
 function MediaRemote:startService()
     local args = "start " .. tostring(ffi.C.getpid()) .. (self:demo() and " --demo" or "")
+        .. (self:audio() and " --audio" or "")
     logger.info("btmedia:", Service.sh(self.path, args))
 end
 

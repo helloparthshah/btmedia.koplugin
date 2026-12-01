@@ -100,7 +100,7 @@ class Service:
 
     async def start_bluetooth(self) -> None:
         device = await self.open_device()
-        self.remote = R.MediaRemote(device, on_change=self.remember)
+        self.remote = R.MediaRemote(device, on_change=self.remember, audio=self.args.audio)
         self.remote.configure()
         await asyncio.wait_for(device.power_on(), 20)
         await self.remote.start()
@@ -214,6 +214,7 @@ def main() -> int:
     p.add_argument("--data-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data"))
     p.add_argument("--parent-pid", type=int, default=0)
     p.add_argument("--demo", action="store_true")
+    p.add_argument("--audio", action="store_true", help="also act as headphones (A2DP)")
     p.add_argument("--log", default="")
     args = p.parse_args()
     handlers = [logging.StreamHandler()]

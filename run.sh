@@ -1,6 +1,6 @@
 #!/bin/sh
 # Starts or stops the Media remote service.
-#   run.sh start <koreader-pid> [--demo]
+#   run.sh start <koreader-pid> [--demo] [--audio]
 #   run.sh stop
 #   run.sh status
 # The bundled Python is started through its own loader and libraries
@@ -26,7 +26,8 @@ start)
         exit 0
     fi
     PARENT="${2:-0}"
-    EXTRA="$3"
+    shift 2 2>/dev/null || shift $#
+    EXTRA="$*"     # --demo, --audio
     # the loader finds every library in runtime/lib; Python finds its
     # standard library and packages from PYTHONHOME
     if [ -n "$BTMEDIA_PYTHON" ]; then

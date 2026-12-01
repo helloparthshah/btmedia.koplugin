@@ -85,18 +85,21 @@ async def wait_for(predicate, what, timeout=10):
 import logging
 logging.basicConfig(level=os.environ.get("LOG", "WARNING"))
 
-async def main():
+async def main(audio):
+    PhoneProtocol.track = {"title": "Clair de lune", "artist": "Debussy", "album": "Suite bergamasque", "ms": "301000"}
     link = LocalLink()
     kindle = make_device(link, KINDLE, "Kindle Remote")
     phone = make_device(link, PHONE, "Phone")
 
     states = []
-    remote = R.MediaRemote(kindle, on_change=lambda s: states.append(dict(s)))
+    remote = R.MediaRemote(kindle, on_change=lambda s: states.append(dict(s)), audio=audio)
     remote.configure()
     await kindle.power_on()
     await remote.start()
     assert remote.state["phase"] == "ready"
-    assert kindle.class_of_device == R.CLASS_OF_DEVICE
+    assert kindle.class_of_device == (R.CLASS_OF_DEVICE if audio else R.REMOTE_CLASS_OF_DEVICE)
+    has_sink = R.A2DP_SINK_HANDLE in kindle.sdp_service_records
+    assert has_sink == audio, "an audio sink only when acting as headphones"
 
     delegate = PhoneDelegate()
     phone_avrcp = PhoneProtocol(delegate)
@@ -166,4 +169,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    for audio in (False, True):
+        print("as headphones:" if audio else "as a remote control:")
+        asyncio.run(main(audio))

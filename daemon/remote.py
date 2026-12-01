@@ -28,6 +28,8 @@ log = logging.getLogger("btmedia.remote")
 # Class of device: Audio/Video, Headphones (major 0x04, minor 0x06), with the
 # Audio + Rendering service bits, so phones and PCs offer it as headphones.
 CLASS_OF_DEVICE = 0x240418
+# Without the audio connection: Peripheral, Remote control (major 0x05, minor 0x03)
+REMOTE_CLASS_OF_DEVICE = 0x00050C
 
 A2DP_SINK_HANDLE = 0x00010001
 AVRCP_CONTROLLER_HANDLE = 0x00010002
@@ -78,9 +80,15 @@ def sbc_capabilities() -> avdtp.MediaCodecCapabilities:
     )
 
 
-def sdp_records() -> dict:
-    """A2DP sink + AVRCP controller (to control the player) + AVRCP target
-    (category 2, "amplifier": lets the phone use absolute volume with us)."""
+def sdp_records(audio: bool = True) -> dict:
+    """AVRCP controller (to control the player), and with `audio` also an A2DP
+    sink + AVRCP target (category 2, "amplifier": absolute volume)."""
+    if not audio:
+        return {
+            AVRCP_CONTROLLER_HANDLE: avrcp.ControllerServiceSdpRecord(
+                AVRCP_CONTROLLER_HANDLE
+            ).to_service_attributes(),
+        }
     return {
         A2DP_SINK_HANDLE: a2dp.make_audio_sink_service_sdp_records(A2DP_SINK_HANDLE),
         AVRCP_CONTROLLER_HANDLE: avrcp.ControllerServiceSdpRecord(
@@ -132,8 +140,12 @@ class MediaRemote:
     """Owns the Bluetooth session with one phone/PC at a time and keeps a
     plain-dict `state` the KOReader plugin shows."""
 
-    def __init__(self, device: Device, on_change=None) -> None:
+    def __init__(self, device: Device, on_change=None, audio: bool = False) -> None:
+        """audio: also act as headphones (A2DP). Phones then treat the Kindle as
+        an audio device and Android moves its sound to it when a key is
+        pressed; without it the Kindle is a plain AVRCP remote."""
         self.device = device
+        self.audio = audio
         self.on_change = on_change
         self.connection: Connection | None = None
         self.avrcp_started = False
@@ -163,13 +175,14 @@ class MediaRemote:
         d.le_enabled = False
         d.classic_ssp_enabled = True
         d.classic_sc_enabled = True
-        d.class_of_device = CLASS_OF_DEVICE
-        d.sdp_service_records = sdp_records()
+        d.class_of_device = CLASS_OF_DEVICE if self.audio else REMOTE_CLASS_OF_DEVICE
+        d.sdp_service_records = sdp_records(self.audio)
         d.pairing_config_factory = lambda connection: pairing.PairingConfig(
             sc=True, mitm=False, bonding=True, delegate=PairingWindow(self)
         )
-        listener = avdtp.Listener.for_device(d)
-        listener.on(listener.EVENT_CONNECTION, self._on_avdtp_server)
+        if self.audio:
+            listener = avdtp.Listener.for_device(d)
+            listener.on(listener.EVENT_CONNECTION, self._on_avdtp_server)
         self.avrcp.listen(d)
         self.avrcp.on(self.avrcp.EVENT_START, self._on_avrcp_start)
         self.avrcp.on(self.avrcp.EVENT_STOP, self._on_avrcp_stop)
@@ -252,7 +265,8 @@ class MediaRemote:
         except Exception as e:  # noqa: BLE001 - names are optional
             log.debug("remote name: %s", e)
         # phones usually open AVRCP themselves once audio is set up; if not, we do
-        await asyncio.sleep(3)
+        # (as a plain remote nothing else will open it, so don't wait long)
+        await asyncio.sleep(3 if self.audio else 1)
         if connection is self.connection and not self.avrcp_started:
             try:
                 await self.avrcp.connect(connection)
@@ -273,6 +287,8 @@ class MediaRemote:
             await connection.authenticate()
             await connection.encrypt()
             # open the audio signalling channel so the phone treats us as headphones
+            if not self.audio:
+                return True
             try:
                 server = await avdtp.Protocol.connect(connection)
                 server.add_sink(sbc_capabilities())
