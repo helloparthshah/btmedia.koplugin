@@ -278,9 +278,44 @@ function Remote:banner(str, y)
     return h
 end
 
+--- The progress line and the times: rebuilt every second while playing.
+function Remote:buildProgress()
+    for _, w in ipairs(self.dyn_widgets or {}) do w:free() end
+    self.dyn_widgets, self.dyn_ops = {}, {}
+    local g = self.progress
+    if not g then return end
+    local s = self.state
+    local dur, pos = s.duration_ms or 0, self:position()
+    local frac = dur > 0 and math.max(0, math.min(1, pos / dur)) or 0
+    local thick = math.max(2, px(3))
+    local left = line(dur > 0 and clock(pos) or "", g.w / 3, "cfont", 15, INK_2)
+    local right = line(dur > 0 and clock(dur) or "", g.w / 3, "cfont", 15, INK_2)
+    self.dyn_widgets = { left, right }
+    g.text_h = left:getSize().h
+    self.dyn_ops = { function(bb, ox, oy)
+        bb:paintRect(ox + g.x, oy + g.y - math.floor(thick / 2), g.w, thick, LINE)
+        if dur > 0 then
+            local fill = math.floor(g.w * frac)
+            bb:paintRect(ox + g.x, oy + g.y - math.floor(thick / 2), fill, thick, BLACK)
+            bb:paintCircle(ox + g.x + fill, oy + g.y, px(9), BLACK)
+        end
+        left:paintTo(bb, ox + g.x, oy + g.t_y)
+        right:paintTo(bb, ox + g.x + g.w - right:getSize().w, oy + g.t_y)
+    end }
+    self.shown_second = math.floor(pos / 1000)
+end
+
+function Remote:freeCache()
+    if self.cache then self.cache:free(); self.cache = nil end
+end
+
 function Remote:build()
     if self.widgets then for _, w in ipairs(self.widgets) do w:free() end end
+    if self[1] and self[1].free then self[1]:free() end
+    self:freeCache()  -- the still part is drawn again on the next paint
     self.widgets, self.ops, self.hits = {}, {}, {}
+    self.progress = nil
+    self.dyn_ops = {}
     local W, H = self.dimen.w, self.dimen.h
     local s = self.state
     local bar = TitleBar:new {
@@ -344,30 +379,16 @@ function Remote:build()
     if artist then ty = ty + px(6) + self:putCentered(artist, ty) end
     if album then self:putCentered(album, ty + px(2)) end
 
-    -- progress: a thin line, filled up to now, with a dot
+    -- progress: drawn on its own (it changes every second; the rest doesn't)
     local pw = cw
     local px0 = math.floor((W - pw) / 2)
-    local dur, pos = s.duration_ms or 0, self:position()
-    local frac = dur > 0 and math.max(0, math.min(1, pos / dur)) or 0
-    local thick = math.max(2, px(3))
-    self:draw(function(bb, ox, oy)
-        bb:paintRect(ox + px0, oy + progress_y - math.floor(thick / 2), pw, thick, LINE)
-        if dur > 0 then
-            local fill = math.floor(pw * frac)
-            bb:paintRect(ox + px0, oy + progress_y - math.floor(thick / 2), fill, thick, BLACK)
-            bb:paintCircle(ox + px0 + fill, oy + progress_y, px(9), BLACK)
-        end
-    end)
-    local status = s.status == "paused" and _("Paused") or s.status == "stopped" and _("Stopped") or ""
     local t_y = progress_y + px(16)
-    local left = line(dur > 0 and clock(pos) or "", pw / 3, "cfont", 15, INK_2)
-    local right = line(dur > 0 and clock(dur) or "", pw / 3, "cfont", 15, INK_2)
-    self:put(left, px0, t_y)
-    self:put(right, px0 + pw - right:getSize().w, t_y)
+    self.progress = { x = px0, w = pw, y = progress_y, t_y = t_y }
+    local status = s.status == "paused" and _("Paused") or s.status == "stopped" and _("Stopped") or ""
     if status ~= "" then self:putCentered(line(note(status:upper()), pw / 3, "NotoSans-Bold.ttf", 14, INK_2), t_y) end
-    -- what a new second redraws (a quick e-ink update of just this strip)
-    self.progress_rect = Geom:new { x = 0, y = progress_y - px(14), w = W, h = t_y + left:getSize().h - progress_y + px(16) }
-    self.shown_second = math.floor(pos / 1000)
+    self:buildProgress()
+    self.progress_rect = Geom:new { x = 0, y = progress_y - px(14), w = W,
+        h = t_y + self.progress.text_h - progress_y + px(16) }
 
     -- transport
     local cx = math.floor(W / 2)
@@ -457,9 +478,17 @@ function Remote:buildIdle(y, cw)
 end
 
 function Remote:paintTo(bb, x, y)
-    bb:paintRect(x, y, self.dimen.w, self.dimen.h, WHITE)
-    if self[1] then self[1]:paintTo(bb, x, y) end
-    for _, op in ipairs(self.ops) do op(bb, x, y) end
+    local W, H = self.dimen.w, self.dimen.h
+    -- the still part (title bar, record, names, buttons) is drawn once into an
+    -- image and copied each time: only the progress strip is drawn per second
+    if not self.cache then
+        self.cache = Blitbuffer.new(W, H, bb:getType())
+        self.cache:fill(WHITE)
+        if self[1] then self[1]:paintTo(self.cache, 0, 0) end
+        for _, op in ipairs(self.ops) do op(self.cache, 0, 0) end
+    end
+    bb:blitFrom(self.cache, x, y, 0, 0, W, H)
+    for _, op in ipairs(self.dyn_ops or {}) do op(bb, x, y) end
     if self.pressed then
         local h = self.pressed
         bb:invertRect(x + h.x, y + h.y, h.w, h.h)
@@ -483,10 +512,9 @@ function Remote:press(h)
     -- "fast" suits the flash (pure black and white); the redraw after the
     -- command cleans it up
     UIManager:setDirty(self, function() return "fast", Geom:new { x = h.x, y = h.y, w = h.w, h = h.h } end)
-    UIManager:scheduleIn(0.12, function()
+    UIManager:scheduleIn(0.05, function()  -- (lets the flash show first)
         self.pressed = nil
-        h.fn()
-        if not self.closed then self:refresh() end
+        h.fn()  -- (redraws)
     end)
 end
 
@@ -548,7 +576,15 @@ function Remote:readWatch()
             local ok, reply = pcall(json.decode, line)
             if ok and type(reply) == "table" then
                 reply = clean(reply)
-                if reply.state then self:setState(reply.state); got = true end
+                if reply.state then
+                    if self.hold_until and now() < self.hold_until then
+                        reply.state.status = self.state.status  -- a play/pause just pressed
+                    end
+                    self:setState(reply.state); got = true
+                end
+                if reply.ok == false and reply.error then
+                    UIManager:show(InfoMessage:new { text = reply.error, timeout = 3 })
+                end
             end
         elseif err == "timeout" then
             self.partial = partial ~= "" and partial or nil
@@ -614,17 +650,35 @@ function Remote:tick()
         self:refresh()
     elseif self.progress_rect and math.floor(self:position() / 1000) ~= self.shown_second then
         local rect = self.progress_rect
-        self:build()
+        self:buildProgress()
         -- "ui", not "fast": fast updates are black and white only and leave the
         -- grey track and soft edges half drawn
         UIManager:setDirty(self, function() return "ui", rect end)
     end
 end
 
+local INSTANT = { play_pause = true, next = true, previous = true, volume_up = true, volume_down = true }
+
 function Remote:send(cmd)
+    -- the media keys go over the open watch connection: no waiting for the
+    -- service; what happens comes back as the next state
+    if INSTANT[cmd] and self.watch then
+        local ok = self.watch:send(json.encode { cmd = cmd } .. "\n")
+        if ok then
+            if cmd == "play_pause" and self.state.control then
+                self.state.status = self.state.status == "playing" and "paused" or "playing"
+                self.received_at = now()
+                self.hold_until = now() + 2  -- don't flip back on a state sent before the key
+            end
+            self:refresh()
+            return
+        end
+        self:closeWatch()
+    end
     local reply, err = Service.call(cmd, 3)
     if not reply then
         UIManager:show(InfoMessage:new { text = _("Couldn't reach the Bluetooth service: ") .. tostring(err), timeout = 3 })
+        self:refresh()  -- (clears a button's flash)
         return
     end
     if reply.state then self:setState(reply.state) end
@@ -685,6 +739,7 @@ function Remote:onClose()
     self.closed = true
     if self.poller then UIManager:unschedule(self.poller) end
     self:closeWatch()
+    self:freeCache()
     UIManager:close(self)
     UIManager:setDirty("all", "full")
     return true

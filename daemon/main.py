@@ -68,8 +68,7 @@ class Service:
 
     def on_change(self, state: dict) -> None:
         self.remember(state)
-        event, self.changed = self.changed, asyncio.Event()
-        event.set()
+        self.on_change_push()
 
     def remember(self, state: dict) -> None:
         """Saves the connected device (and its name once known)."""
@@ -177,25 +176,68 @@ class Service:
                 return {"ok": False, "error": err, "state": self.snapshot()}
         return {"ok": True, "state": self.snapshot()}
 
-    async def watch(self, writer) -> None:
-        """Streams the state to the plugin: now, on each change, every 5 s."""
-        while not self.stopping.is_set():
-            event = self.changed
-            reply = await self.handle({"cmd": "state"})
-            writer.write((json.dumps(reply) + "\n").encode())
-            await writer.drain()
-            try:
-                await asyncio.wait_for(event.wait(), 5)
-                await asyncio.sleep(0.1)  # one update for a burst of changes
-            except asyncio.TimeoutError:
-                pass
+    async def watch(self, reader, writer) -> None:
+        """Streams the state to the plugin: now, on each change and every 5 s.
+        A position moving on alone isn't a change (the screen moves its clock
+        by itself). Commands may come on the same connection: their replies are
+        pushed like states, so the screen never waits for one."""
+        lock = asyncio.Lock()
+
+        async def send(reply: dict) -> None:
+            async with lock:
+                writer.write((json.dumps(reply) + "\n").encode())
+                await writer.drain()
+
+        async def commands() -> None:
+            while line := await reader.readline():
+                try:
+                    reply = await self.handle(json.loads(line))
+                except Exception as e:  # noqa: BLE001
+                    log.exception("command failed")
+                    reply = {"ok": False, "error": str(e)}
+                await send(reply)
+                self.on_change_push()
+
+        task = asyncio.ensure_future(commands())
+        sent_key, sent_at = None, 0.0
+        loop = asyncio.get_running_loop()
+        try:
+            while not self.stopping.is_set() and not task.done():
+                event = self.changed
+                reply = await self.handle({"cmd": "state"})
+                state = reply.get("state") or {}
+                key = json.dumps({k: v for k, v in state.items()
+                                  if k not in ("position_ms", "position_at")}, sort_keys=True)
+                # a seek (the position not where it would be) also counts
+                if key != sent_key or loop.time() - sent_at >= 5 or self.seeked(state):
+                    await send(reply)
+                    sent_key, sent_at = key, loop.time()
+                    self.sent_position = (state.get("position_ms") or 0, loop.time(), state.get("status"))
+                try:
+                    await asyncio.wait_for(event.wait(), 5)
+                    await asyncio.sleep(0.1)  # one update for a burst of changes
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            task.cancel()
+
+    def seeked(self, state: dict) -> bool:
+        last = getattr(self, "sent_position", None)
+        if not last or state.get("status") != "playing" or last[2] != "playing":
+            return False
+        expected = last[0] + (asyncio.get_running_loop().time() - last[1]) * 1000
+        return abs((state.get("position_ms") or 0) - expected) > 3000
+
+    def on_change_push(self) -> None:
+        event, self.changed = self.changed, asyncio.Event()
+        event.set()
 
     async def client(self, reader, writer) -> None:
         try:
             while line := await reader.readline():
                 msg = json.loads(line)
                 if msg.get("cmd") == "watch":
-                    await self.watch(writer)
+                    await self.watch(reader, writer)
                     return
                 try:
                     reply = await self.handle(msg)

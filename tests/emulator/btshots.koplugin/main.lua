@@ -76,12 +76,65 @@ local STEPS = {
     function() shot("closed") end,
 }
 
+--- BT_SOAK=<seconds>: open the remote, tap buttons for a while and log how
+-- late the UI loop runs, how long taps take and Lua memory (finds hangs/leaks).
+local function soak(seconds)
+    local p = plugin(); p:setDemo(true); p:open()
+    local t0 = os.time()
+    local ids = { "play_pause", "next", "play_pause", "previous", "volume_up" }
+    local k = 0
+    local worst = 0
+    local function beat()
+        local start = os.clock()
+        local wall = require("ui/time").now()
+        UIManager:scheduleIn(0.1, function()
+            local late = require("ui/time").to_ms(require("ui/time").now() - wall) - 100
+            if late > worst then worst = late end
+        end)
+        k = k + 1
+        local w = remote()
+        if w and not w._timed then  -- time each paint of the screen
+            w._timed = true
+            local orig = w.paintTo
+            w.paintTo = function(self, ...)
+                local t = require("ui/time").now()
+                orig(self, ...)
+                local ms = require("ui/time").to_ms(require("ui/time").now() - t)
+                PAINTS = (PAINTS or 0) + 1; PAINT_MS = (PAINT_MS or 0) + ms
+                if ms > (PAINT_MAX or 0) then PAINT_MAX = ms end
+            end
+        end
+        if w and k % 3 == 0 and w.hits then
+            local id = ids[(k / 3) % #ids + 1]
+            for _, h in ipairs(w.hits) do
+                if h.id == id then
+                    local t = require("ui/time").now()
+                    w:onTap(nil, { pos = { x = h.x + h.w / 2, y = h.y + h.h / 2 } })
+                    log(string.format("tap %s %.0fms", id, require("ui/time").to_ms(require("ui/time").now() - t)))
+                end
+            end
+        end
+        if k % 10 == 0 then
+            collectgarbage()
+            log(string.format("t=%ds mem=%.0fKB worst_loop_delay=%dms paints=%d avg=%.1fms max=%dms state=%s/%s watch=%s",
+                os.time() - t0, collectgarbage("count"), worst, PAINTS or 0, (PAINT_MS or 0) / math.max(1, PAINTS or 0),
+                PAINT_MAX or 0, w and w.state.phase or "-", w and w.state.status or "-", tostring(w and w.watch ~= nil)))
+            worst, PAINTS, PAINT_MS, PAINT_MAX = 0, 0, 0, 0
+        end
+        if os.time() - t0 < seconds then UIManager:scheduleIn(1, beat) else
+            shot("soak_end"); log("done"); UIManager:quit() end
+    end
+    UIManager:scheduleIn(3, beat)
+end
+
 local Shots = WidgetContainer:extend { name = "btshots", is_doc_only = false }
 
 function Shots:init()
     if Shots.started then return end
     Shots.started = true
     os.execute("mkdir -p '" .. OUT .. "'")
+    local soak_s = tonumber(os.getenv("BT_SOAK") or "")
+    if soak_s then UIManager:scheduleIn(5, function() soak(soak_s) end) return end
     local i = 0
     local function step()
         i = i + 1
