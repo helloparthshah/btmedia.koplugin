@@ -1,4 +1,4 @@
-# Media remote (test build): control music over Bluetooth from KOReader
+# Media remote: control music over Bluetooth from KOReader
 
 Pairs the Kindle with your phone or PC as a **Bluetooth media remote**:
 
@@ -14,7 +14,7 @@ No app is needed on the phone or PC, and the sound stays where it is.
 "Show as headphones" (☰) pairs as headphones instead (A2DP + AVRCP keys) for
 devices that refuse the above; then the phone may move its sound to the Kindle.
 
-**Test build for a Kindle Paperwhite 6 (MediaTek Bluetooth). Not published.**
+**Tested on a Kindle Paperwhite 6 (MediaTek Bluetooth) with Android.**
 
 ## How it works
 
@@ -53,22 +53,22 @@ restart KOReader. Open it from Tools › Media remote (or bind a gesture).
 ## If something goes wrong
 
 Logs are in `btmedia.koplugin/data/`: `service.log` (the service) and
-`stdout.log` (Python's own errors). Send me both.
+`stdout.log` (Python's own errors).
 
 By SSH:
 
     sh /mnt/us/koreader/plugins/btmedia.koplugin/run.sh stop
     initctl start btmanagerd; initctl start acsbtfd    # Amazon's Bluetooth back
 
-## What I'm unsure about until it runs on the Kindle
+## Status
 
-- Opening `/dev/stpbt` with Bumble's `file:` transport (kindle-hid-passthrough
-  does the same on the Paperwhite 6).
-- Whether Windows and macOS send track info over AVRCP (Android and Linux do).
-- Volume: absolute volume where the phone/PC supports it, else volume keys.
+- Works: Paperwhite 6 with Android (song info, buttons, sound stays on the phone).
+- Not yet tried: Windows, macOS, Linux, other Kindles.
 
 ## Development
 
     tools/build_runtime.sh <work-dir> .     # ARM runtime (Ubuntu 24.04 host, armhf sources)
     python tests/test_remote.py             # Bluetooth logic vs an emulated phone (Bumble)
     python tests/run_lua.py tests/test_ui.lua   # the screen vs the service in demo mode
+
+The runtime (~45 MB) isn't in git: build it, or take it from a release zip.
