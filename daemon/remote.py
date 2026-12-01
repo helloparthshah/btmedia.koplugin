@@ -1,0 +1,417 @@
+"""
+The Kindle as Bluetooth headphones that also act as a remote control.
+
+To a phone or PC the Kindle looks like a pair of headphones: an A2DP sink
+(the audio it receives is thrown away) and an AVRCP controller. AVRCP is how
+car stereos and headphones control playback and show the song: it lets us
+
+  * send play / pause / next / previous key presses,
+  * read the title, artist, album and length of the current track,
+  * be told when the track or the play state changes,
+  * change the volume (headphone-style "absolute volume", or volume keys).
+
+Everything here talks to a Bumble `Device`, so it runs the same against the
+Kindle's real Bluetooth chip or against Bumble's emulated controllers in tests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+from bumble import a2dp, avc, avdtp, avrcp, core, hci, pairing
+from bumble.device import Connection, Device
+
+log = logging.getLogger("btmedia.remote")
+
+# Class of device: Audio/Video, Headphones (major 0x04, minor 0x06), with the
+# Audio + Rendering service bits, so phones and PCs offer it as headphones.
+CLASS_OF_DEVICE = 0x240418
+
+A2DP_SINK_HANDLE = 0x00010001
+AVRCP_CONTROLLER_HANDLE = 0x00010002
+AVRCP_TARGET_HANDLE = 0x00010003
+
+KEY = avc.PassThroughFrame.OperationId
+ATTRS = [
+    avrcp.MediaAttributeId.TITLE,
+    avrcp.MediaAttributeId.ARTIST_NAME,
+    avrcp.MediaAttributeId.ALBUM_NAME,
+    avrcp.MediaAttributeId.PLAYING_TIME,
+]
+PLAY_STATUS = {
+    avrcp.PlayStatus.STOPPED: "stopped",
+    avrcp.PlayStatus.PLAYING: "playing",
+    avrcp.PlayStatus.PAUSED: "paused",
+    avrcp.PlayStatus.FWD_SEEK: "playing",
+    avrcp.PlayStatus.REV_SEEK: "playing",
+}
+VOLUME_STEP = 8  # of 127
+
+
+def sbc_capabilities() -> avdtp.MediaCodecCapabilities:
+    """What audio we say we accept: every SBC mode (we never decode it)."""
+    return avdtp.MediaCodecCapabilities(
+        media_type=avdtp.AVDTP_AUDIO_MEDIA_TYPE,
+        media_codec_type=a2dp.A2DP_SBC_CODEC_TYPE,
+        media_codec_information=a2dp.SbcMediaCodecInformation(
+            sampling_frequency=a2dp.SbcMediaCodecInformation.SamplingFrequency.SF_48000
+            | a2dp.SbcMediaCodecInformation.SamplingFrequency.SF_44100
+            | a2dp.SbcMediaCodecInformation.SamplingFrequency.SF_32000
+            | a2dp.SbcMediaCodecInformation.SamplingFrequency.SF_16000,
+            channel_mode=a2dp.SbcMediaCodecInformation.ChannelMode.MONO
+            | a2dp.SbcMediaCodecInformation.ChannelMode.DUAL_CHANNEL
+            | a2dp.SbcMediaCodecInformation.ChannelMode.STEREO
+            | a2dp.SbcMediaCodecInformation.ChannelMode.JOINT_STEREO,
+            block_length=a2dp.SbcMediaCodecInformation.BlockLength.BL_4
+            | a2dp.SbcMediaCodecInformation.BlockLength.BL_8
+            | a2dp.SbcMediaCodecInformation.BlockLength.BL_12
+            | a2dp.SbcMediaCodecInformation.BlockLength.BL_16,
+            subbands=a2dp.SbcMediaCodecInformation.Subbands.S_4
+            | a2dp.SbcMediaCodecInformation.Subbands.S_8,
+            allocation_method=a2dp.SbcMediaCodecInformation.AllocationMethod.LOUDNESS
+            | a2dp.SbcMediaCodecInformation.AllocationMethod.SNR,
+            minimum_bitpool_value=2,
+            maximum_bitpool_value=53,
+        ),
+    )
+
+
+def sdp_records() -> dict:
+    """A2DP sink + AVRCP controller (to control the player) + AVRCP target
+    (category 2, "amplifier": lets the phone use absolute volume with us)."""
+    return {
+        A2DP_SINK_HANDLE: a2dp.make_audio_sink_service_sdp_records(A2DP_SINK_HANDLE),
+        AVRCP_CONTROLLER_HANDLE: avrcp.ControllerServiceSdpRecord(
+            AVRCP_CONTROLLER_HANDLE
+        ).to_service_attributes(),
+        AVRCP_TARGET_HANDLE: avrcp.TargetServiceSdpRecord(
+            AVRCP_TARGET_HANDLE,
+            supported_features=avrcp.TargetFeatures.CATEGORY_2,
+        ).to_service_attributes(),
+    }
+
+
+class AutoAccept(pairing.PairingDelegate):
+    """Headphone-style "just works" pairing: no PIN, accept every request."""
+
+    def __init__(self) -> None:
+        super().__init__(io_capability=pairing.PairingDelegate.NO_OUTPUT_NO_INPUT)
+
+    async def accept(self) -> bool:
+        return True
+
+    async def confirm(self, auto: bool = False) -> bool:
+        return True
+
+
+class VolumeDelegate(avrcp.Delegate):
+    """Our AVRCP target side: the phone tells us its volume (absolute volume)."""
+
+    def __init__(self, remote: "MediaRemote") -> None:
+        super().__init__(supported_events=[avrcp.EventId.VOLUME_CHANGED])
+        self.remote = remote
+        self.volume = 64
+
+    async def set_absolute_volume(self, volume: int) -> None:
+        self.volume = volume
+        self.remote.state["volume"] = volume
+        self.remote.changed()
+
+    async def get_absolute_volume(self) -> int:
+        return self.volume
+
+
+class MediaRemote:
+    """Owns the Bluetooth session with one phone/PC at a time and keeps a
+    plain-dict `state` the KOReader plugin shows."""
+
+    def __init__(self, device: Device, on_change=None) -> None:
+        self.device = device
+        self.on_change = on_change
+        self.connection: Connection | None = None
+        self.avrcp_started = False
+        self.tasks: list[asyncio.Task] = []
+        self.delegate = VolumeDelegate(self)
+        self.avrcp = avrcp.Protocol(self.delegate)
+        # Bumble can't take AVRCP requests interleaved: one at a time
+        self.io = asyncio.Lock()
+        self.state = {
+            "phase": "starting",      # starting | ready | connecting | connected | error
+            "discoverable": False,
+            "peer": None,             # { "name", "address" }
+            "control": False,         # AVRCP (play/pause, track info) available
+            "status": "unknown",      # playing | paused | stopped | unknown
+            "title": "", "artist": "", "album": "",
+            "duration_ms": 0, "position_ms": 0, "position_at": 0.0,
+            "volume": None,
+            "message": "",
+        }
+
+    # -- setup ------------------------------------------------------------------
+
+    def configure(self) -> None:
+        """Call before power_on: classic, headphones, SDP records, servers."""
+        d = self.device
+        d.classic_enabled = True
+        d.le_enabled = False
+        d.classic_ssp_enabled = True
+        d.classic_sc_enabled = True
+        d.class_of_device = CLASS_OF_DEVICE
+        d.sdp_service_records = sdp_records()
+        d.pairing_config_factory = lambda connection: pairing.PairingConfig(
+            sc=True, mitm=False, bonding=True, delegate=AutoAccept()
+        )
+        listener = avdtp.Listener.for_device(d)
+        listener.on(listener.EVENT_CONNECTION, self._on_avdtp_server)
+        self.avrcp.listen(d)
+        self.avrcp.on(self.avrcp.EVENT_START, self._on_avrcp_start)
+        self.avrcp.on(self.avrcp.EVENT_STOP, self._on_avrcp_stop)
+        d.on(d.EVENT_CONNECTION, self._on_connection)
+
+    async def start(self) -> None:
+        """After power_on: wait for a phone/PC (connectable, not discoverable)."""
+        await self.device.set_connectable(True)
+        self.state["phase"] = "ready"
+        self.changed()
+
+    # -- state ------------------------------------------------------------------
+
+    def changed(self) -> None:
+        if self.on_change:
+            self.on_change(self.state)
+
+    def snapshot(self) -> dict:
+        s = dict(self.state)
+        # the position moves on by itself while playing
+        if s["status"] == "playing" and s["position_at"]:
+            s["position_ms"] = min(
+                s["duration_ms"] or 10**12,
+                s["position_ms"] + int((time.time() - s["position_at"]) * 1000),
+            )
+        return s
+
+    # -- connections --------------------------------------------------------------
+
+    def _on_connection(self, connection: Connection) -> None:
+        if connection.transport != core.PhysicalTransport.BR_EDR:
+            return
+        log.info("connection from %s", connection.peer_address)
+        self.connection = connection
+        self.state["phase"] = "connected"
+        self.state["peer"] = {"address": str(connection.peer_address), "name": ""}
+        self.state["message"] = ""
+        self.changed()
+        connection.on(connection.EVENT_DISCONNECTION, lambda reason: self._on_disconnection(connection))
+        self._spawn(self._after_connect(connection))
+
+    def _on_disconnection(self, connection: Connection) -> None:
+        if connection is not self.connection:
+            return
+        log.info("disconnected")
+        self.connection = None
+        self._cancel_tasks()
+        self.avrcp_started = False
+        self.state.update(phase="ready", peer=None, control=False, status="unknown",
+                          title="", artist="", album="", duration_ms=0, position_ms=0, position_at=0.0)
+        self.changed()
+
+    async def _after_connect(self, connection: Connection) -> None:
+        try:
+            name = await self.device.request_remote_name(connection)
+            if self.state["peer"]:
+                self.state["peer"]["name"] = name
+                self.changed()
+        except Exception as e:  # noqa: BLE001 - names are optional
+            log.debug("remote name: %s", e)
+        # phones usually open AVRCP themselves once audio is set up; if not, we do
+        await asyncio.sleep(3)
+        if connection is self.connection and not self.avrcp_started:
+            try:
+                await self.avrcp.connect(connection)
+            except Exception as e:  # noqa: BLE001
+                log.warning("AVRCP connect failed: %s", e)
+                self.state["message"] = "Connected, but it doesn't offer media control."
+                self.changed()
+
+    async def connect_to(self, address: str) -> bool:
+        """Reconnect to a paired phone/PC (it must be nearby with Bluetooth on)."""
+        self.state["phase"] = "connecting"
+        self.state["message"] = ""
+        self.changed()
+        try:
+            connection = await self.device.connect(
+                address, transport=core.PhysicalTransport.BR_EDR, timeout=15
+            )
+            await connection.authenticate()
+            await connection.encrypt()
+            # open the audio signalling channel so the phone treats us as headphones
+            try:
+                server = await avdtp.Protocol.connect(connection)
+                server.add_sink(sbc_capabilities())
+            except Exception as e:  # noqa: BLE001 - control can work without it
+                log.info("AVDTP connect: %s", e)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.info("reconnect to %s failed: %s", address, e)
+            if not self.connection:
+                self.state["phase"] = "ready"
+                self.state["message"] = "Couldn't reach it. Is its Bluetooth on?"
+                self.changed()
+            return False
+
+    async def set_discoverable(self, on: bool, seconds: int = 120) -> None:
+        """Pairing mode: shows up as 'Kindle Remote' in Bluetooth settings."""
+        await self.device.set_discoverable(on)
+        self.state["discoverable"] = on
+        self.changed()
+        if on:
+            async def later():
+                await asyncio.sleep(seconds)
+                if self.state["discoverable"]:
+                    await self.set_discoverable(False)
+            self._spawn(later())
+
+    async def disconnect(self) -> None:
+        if self.connection:
+            await self.connection.disconnect()
+
+    # -- audio (accepted and dropped) -------------------------------------------
+
+    def _on_avdtp_server(self, server: avdtp.Protocol) -> None:
+        log.info("audio channel opened")
+        sink = server.add_sink(sbc_capabilities())
+        sink.on("rtp_packet", lambda packet: None)
+
+    # -- control ----------------------------------------------------------------
+
+    def _on_avrcp_start(self) -> None:
+        log.info("media control ready")
+        self.avrcp_started = True
+        self.state["control"] = True
+        self.state["message"] = ""
+        self.changed()
+        self._spawn(self._session())
+
+    async def _session(self) -> None:
+        """Reads the track, then registers for changes one at a time."""
+        await self._refresh()
+        for watch in (self._watch_status, self._watch_track):
+            ready = asyncio.Event()
+            self._spawn(watch(ready))
+            try:
+                await asyncio.wait_for(ready.wait(), 5)
+            except asyncio.TimeoutError:
+                log.info("%s: no notifications from this player", watch.__name__)
+        self._spawn(self._poll_position())
+
+    def _on_avrcp_stop(self) -> None:
+        self.avrcp_started = False
+        self.state["control"] = False
+        self.changed()
+
+    async def _refresh(self) -> None:
+        """Reads the track's details and the play status."""
+        try:
+            async with self.io:
+                attrs = await self.avrcp.get_element_attributes(0, ATTRS)
+            values = {a.attribute_id: a.attribute_value for a in attrs}
+            self.state["title"] = values.get(avrcp.MediaAttributeId.TITLE, "")
+            self.state["artist"] = values.get(avrcp.MediaAttributeId.ARTIST_NAME, "")
+            self.state["album"] = values.get(avrcp.MediaAttributeId.ALBUM_NAME, "")
+            try:
+                self.state["duration_ms"] = int(values.get(avrcp.MediaAttributeId.PLAYING_TIME, "0") or 0)
+            except ValueError:
+                self.state["duration_ms"] = 0
+        except Exception as e:  # noqa: BLE001
+            log.info("track info: %s", e)
+        await self._read_play_status()
+        self.changed()
+
+    async def _read_play_status(self) -> None:
+        try:
+            async with self.io:
+                st = await self.avrcp.get_play_status()
+            self.state["status"] = PLAY_STATUS.get(st.play_status, "unknown")
+            if st.song_length not in (0, 0xFFFFFFFF):
+                self.state["duration_ms"] = st.song_length
+            if st.song_position != 0xFFFFFFFF:
+                self.state["position_ms"] = st.song_position
+                self.state["position_at"] = time.time()
+        except Exception as e:  # noqa: BLE001
+            log.info("play status: %s", e)
+
+    async def _watch_status(self, ready: asyncio.Event) -> None:
+        try:
+            async for status in self.avrcp.monitor_playback_status():
+                ready.set()
+                self.state["status"] = PLAY_STATUS.get(status, "unknown")
+                await self._read_play_status()
+                self.changed()
+        except Exception as e:  # noqa: BLE001
+            log.info("status notifications ended: %s", e)
+
+    async def _watch_track(self, ready: asyncio.Event) -> None:
+        first = True
+        try:
+            async for _uid in self.avrcp.monitor_track_changed():
+                ready.set()
+                if first:  # the first answer is the current track, already read
+                    first = False
+                    continue
+                await self._refresh()
+        except Exception as e:  # noqa: BLE001
+            log.info("track notifications ended: %s", e)
+
+    async def _poll_position(self) -> None:
+        """Some players never send position updates: ask now and then."""
+        while self.avrcp_started:
+            await asyncio.sleep(10)
+            if self.state["status"] == "playing":
+                await self._read_play_status()
+                self.changed()
+
+    async def press(self, key) -> None:
+        async with self.io:
+            await self.avrcp.send_key_event(key, True)
+            await self.avrcp.send_key_event(key, False)
+
+    async def command(self, name: str) -> str:
+        """play_pause | play | pause | next | previous | volume_up | volume_down"""
+        if not self.avrcp_started:
+            return "Not connected to a player."
+        if name == "play_pause":
+            name = "pause" if self.state["status"] == "playing" else "play"
+        keys = {"play": KEY.PLAY, "pause": KEY.PAUSE, "next": KEY.FORWARD, "previous": KEY.BACKWARD}
+        if name in keys:
+            await self.press(keys[name])
+            if name in ("play", "pause"):  # show it straight away; notifications confirm
+                self.state["status"] = "playing" if name == "play" else "paused"
+                self.changed()
+            return ""
+        if name in ("volume_up", "volume_down"):
+            step = VOLUME_STEP if name == "volume_up" else -VOLUME_STEP
+            if avrcp.EventId.VOLUME_CHANGED in self.avrcp.notification_listeners:
+                # absolute volume: tell the phone our new level, it follows
+                volume = max(0, min(127, self.delegate.volume + step))
+                self.delegate.volume = volume
+                self.state["volume"] = volume
+                self.avrcp.notify_volume_changed(volume)
+                self.changed()
+            else:
+                await self.press(KEY.VOLUME_UP if step > 0 else KEY.VOLUME_DOWN)
+            return ""
+        return "Unknown command: " + name
+
+    # -- tasks ------------------------------------------------------------------
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self.tasks.append(task)
+        task.add_done_callback(lambda t: self.tasks.remove(t) if t in self.tasks else None)
+
+    def _cancel_tasks(self) -> None:
+        for t in list(self.tasks):
+            t.cancel()
+        self.tasks.clear()
