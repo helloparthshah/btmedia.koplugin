@@ -14,7 +14,7 @@
 set -eu
 TOOLS="$(cd "$(dirname "$0")" && pwd)"
 WORK="$1"
-OUT="$2/runtime"
+OUT="$(cd "$2" && pwd)/runtime"
 PKGS="python3.12-minimal libpython3.12-minimal libpython3.12-stdlib libc6 libssl3t64 libffi8
   zlib1g libexpat1 libbz2-1.0 liblzma5 libgcc-s1 libstdc++6 python3-cffi-backend libuuid1 libzstd1"
 

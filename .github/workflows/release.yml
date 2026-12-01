@@ -19,8 +19,8 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Run tests
@@ -37,7 +37,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-user
       - name: Build the ARM runtime
-        run: sh tools/build_runtime.sh "$RUNNER_TEMP/rt" .
+        run: |
+          sh tools/build_runtime.sh "$RUNNER_TEMP/rt" .
+          test -x runtime/usr/bin/python3.12 && test -f runtime/usr/lib/packages.zip
       - name: Build zip
         env:
           TAG: ${{ inputs.version || github.ref_name }}
