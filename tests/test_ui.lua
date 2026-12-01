@@ -52,6 +52,9 @@ package.loaded["logger"] = { dbg = function() end, info = function() end }
 package.loaded["gettext"] = function(s) return s end
 package.loaded["json"] = dofile("tests/json.lua")
 package.loaded["socket"] = SOCKET  -- provided by the runner (a small TCP client)
+package.loaded["libs/libkoreader-lfs"] = { attributes = function(path, what)
+    local f = io.open(path, "rb"); if not f then return nil end
+    local size = f:seek("end"); f:close(); return what == "size" and size or "file" end }
 
 local src = io.open("main.lua"):read("*a"):gsub("local PORT = 47321", "local PORT = " .. PORT)
 local MediaRemote = assert(load(src, "main.lua"))()
@@ -120,4 +123,15 @@ assert(screen.state.discoverable == true, "pairing mode")
 assert(screen:headline():find("Kindle Remote", 1, true))
 screen:onClose()
 assert(#QUEUE == 0, "polling stops when closed")
+-- a copy that lost files is caught before starting anything
+local tmp = os.tmpname(); os.remove(tmp); os.execute("mkdir -p " .. tmp .. "/daemon")
+local fh = io.open(tmp .. "/daemon/a.py", "w"); fh:write("12345"); fh:close()
+fh = io.open(tmp .. "/MANIFEST.txt", "w")
+fh:write("5\tdaemon/a.py\n9\truntime/usr/lib/python3.12/concurrent/futures/thread.py\n3\tdaemon/a.py\n"); fh:close()
+local p2 = MediaRemote:new { path = tmp, ui = { menu = { registerToMainMenu = function() end } } }
+local msg = p2:checkFiles()
+assert(msg and msg:find("2 of 3 files", 1, true) and msg:find("concurrent/futures/thread.py", 1, true) and msg:find("1 incomplete", 1, true), msg)
+fh = io.open(tmp .. "/MANIFEST.txt", "w"); fh:write("5\tdaemon/a.py\n"); fh:close()
+assert(p2:checkFiles() == nil, "complete copy passes")
+os.execute("rm -r " .. tmp)
 print("UI TEST PASSED")

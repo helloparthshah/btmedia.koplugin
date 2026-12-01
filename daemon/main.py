@@ -106,7 +106,9 @@ class Service:
         await self.remote.start()
         log.info("Bluetooth ready as %s", device.public_address)
         if self.args.demo:
+            # the demo phone pairs as a real one would: during pairing mode
             await self.demo_phone.start()
+            await self.remote.set_discoverable(True, 30)
             asyncio.get_running_loop().call_later(2, lambda: asyncio.ensure_future(self.demo_phone.connect()))
         elif self.last_device():
             asyncio.ensure_future(self.remote.connect_to(self.last_device()))

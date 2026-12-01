@@ -12,6 +12,7 @@
 #   runtime/usr/lib/python3.12/   standard library (trimmed)
 #   runtime/usr/lib/python3/dist-packages/   bumble, cryptography, cffi, ...
 set -eu
+TOOLS="$(cd "$(dirname "$0")" && pwd)"
 WORK="$1"
 OUT="$2/runtime"
 PKGS="python3.12-minimal libpython3.12-minimal libpython3.12-stdlib libc6 libssl3t64 libffi8
@@ -49,4 +50,14 @@ rm -rf "$S/test" "$S/idlelib" "$S/tkinter" "$S/turtledemo" "$S/ensurepip" "$S/li
 find "$OUT" -name "__pycache__" -type d -prune -exec rm -rf {} +
 find "$OUT" -name "tests" -type d -path "*dist-packages*" -prune -exec rm -rf {} +
 rm -rf "$OUT/usr/lib/python3/dist-packages/bumble/apps" "$OUT/usr/lib/python3/dist-packages/bin"
+du -sh "$OUT"
+
+# Pack the pure-Python code into two zips (python312.zip is on Python's default
+# path; packages.zip is added by run.sh), compiled by the target Python itself
+# (under qemu-arm when building on x86). Far fewer files survive copying to the
+# Kindle better: file managers have been seen dropping folders.
+PY="qemu-arm -L $OUT $OUT/usr/bin/python3.12"
+[ "$(uname -m)" = "armv7l" ] && PY="$OUT/usr/bin/python3.12"
+PYTHONHOME="$OUT/usr" $PY "$TOOLS/pack_runtime.py" "$OUT"
+find "$OUT" -type f | wc -l
 du -sh "$OUT"

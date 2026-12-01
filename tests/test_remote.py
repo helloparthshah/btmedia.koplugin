@@ -20,6 +20,7 @@ from bumble.controller import Controller
 from bumble.core import PhysicalTransport
 from bumble.device import Device
 from bumble.host import Host
+from bumble.keys import MemoryKeyStore
 from bumble.link import LocalLink
 from bumble.transport.common import AsyncPipeSink
 
@@ -67,6 +68,7 @@ def make_device(link, address, name):
     controller = Controller(name, link=link, public_address=address)
     host = Host(controller, AsyncPipeSink(controller))
     device = Device(name=name, address=hci.Address(address), host=host)
+    device.keystore = MemoryKeyStore()
     device.classic_enabled = True
     device.le_enabled = False
     return device
@@ -101,10 +103,23 @@ async def main():
     phone_avrcp.listen(phone)
     await phone.power_on()
 
-    # the phone connects to the Kindle as it would to headphones
+    # outside pairing mode an unknown device is disconnected, and can't pair
+    stranger = await phone.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: remote.state["phase"] == "ready" and stranger.handle not in phone.connections,
+                   "unknown device dropped outside pairing mode")
+    assert not await remote.is_paired(PHONE)
+
+    # in pairing mode the phone pairs and connects, as it would to headphones
     await remote.set_discoverable(True, seconds=1)
     assert remote.state["discoverable"]
     connection = await phone.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    # pairing itself isn't emulated by Bumble's controllers: check the rule,
+    # then save a key as a completed pairing would
+    window = kindle.pairing_config_factory(connection).delegate
+    assert await window.accept() and await window.confirm(), "pairing accepted in pairing mode"
+    from bumble.keys import PairingKeys
+    await kindle.keystore.update(PHONE, PairingKeys(link_key=PairingKeys.Key(value=bytes(16))))
+    assert await remote.is_paired(PHONE)
     await wait_for(lambda: remote.state["phase"] == "connected", "connection")
     await wait_for(lambda: remote.state["control"], "media control (the Kindle opens AVRCP itself)")
     await wait_for(lambda: remote.state["title"] == "Clair de lune", "track info")
@@ -112,6 +127,7 @@ async def main():
     assert s["artist"] == "Debussy" and s["album"] == "Suite bergamasque" and s["duration_ms"] == 301000, s
     assert s["status"] == "playing", s
     await wait_for(lambda: not remote.state["discoverable"], "pairing mode to time out", 3)
+    assert not await window.accept(), "pairing refused once pairing mode ends"
 
     # play/pause toggles on the current state
     assert await remote.command("play_pause") == ""
@@ -139,6 +155,13 @@ async def main():
     await connection.disconnect()
     await wait_for(lambda: remote.state["phase"] == "ready" and not remote.state["title"], "disconnect")
     assert await remote.command("play") == "Not connected to a player."
+
+    # a paired phone reconnects outside pairing mode
+    assert not remote.state["discoverable"]
+    again = await phone.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: remote.state["control"], "paired phone reconnects")
+    await asyncio.sleep(1)
+    assert remote.state["phase"] == "connected", "a paired device stays connected"
     print("REMOTE TEST PASSED (%d state updates)" % len(states))
 
 

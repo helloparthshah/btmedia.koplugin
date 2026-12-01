@@ -35,7 +35,7 @@ start)
             --port "$PORT" --data-dir "$DATA" --parent-pid "$PARENT" --log "$LOG" $EXTRA \
             >"$DATA/stdout.log" 2>&1 &
     else
-        PYTHONHOME="$RT/usr" PYTHONUNBUFFERED=1 \
+        PYTHONHOME="$RT/usr" PYTHONPATH="$RT/usr/lib/packages.zip" PYTHONUNBUFFERED=1 \
             "$RT/lib/ld-linux-armhf.so.3" --library-path "$RT/lib" \
             "$RT/usr/bin/python3.12" "$DIR/daemon/main.py" \
             --port "$PORT" --data-dir "$DATA" --parent-pid "$PARENT" --log "$LOG" $EXTRA \

@@ -125,15 +125,16 @@ function Remote:headline()
     if self.error then return self.error end
     if s.phase == "starting" then return _("Starting Bluetooth…") end
     if s.phase == "error" then return s.message ~= "" and s.message or _("Bluetooth didn't start.") end
-    if s.discoverable then
-        return _("Pairing: on your phone or PC, open Bluetooth and choose “Kindle Remote”.")
-    end
-    if s.phase == "connecting" then return _("Reconnecting…") end
+    local pairing = _("Pairing: on your phone or PC, open Bluetooth and choose “Kindle Remote”.")
     if s.phase == "connected" then
         local who = s.peer and (s.peer.name ~= "" and s.peer.name or s.peer.address) or "?"
-        if not s.control then return _("Connected to ") .. who .. _(" · waiting for its player…") end
-        return _("Connected to ") .. who
+        local line = _("Connected to ") .. who
+        if not s.control then line = line .. _(" · waiting for its player…") end
+        if s.discoverable then line = line .. "\n" .. pairing end
+        return line
     end
+    if s.discoverable then return pairing end
+    if s.phase == "connecting" then return _("Reconnecting…") end
     return _("Waiting for your phone or PC. Tap ☰ › Pair a device the first time.")
 end
 
@@ -225,7 +226,11 @@ function Remote:poll()
     else
         self.fails = (self.fails or 0) + 1
         -- the service takes a few seconds to start; complain after ~20 s
-        if self.fails > 10 then self.error = _("The Bluetooth service isn't running. ☰ › Start again.") end
+        if self.fails > 10 then
+            local why = self.plugin:lastError()
+            self.error = _("The Bluetooth service isn't running. ☰ › Start again.")
+                .. (why and ("\n\n" .. why) or "")
+        end
         logger.dbg("btmedia: state:", err)
     end
     if self:signature() ~= self.shown then self:refresh() end
@@ -332,7 +337,58 @@ function MediaRemote:restartService()
     self:startService()
 end
 
+--- Compares the files on the Kindle with MANIFEST.txt (copies over USB or a
+-- file manager can drop some). Returns nil if all is well, else a message.
+function MediaRemote:checkFiles()
+    if self.files_ok then return nil end
+    local f = io.open(self.path .. "/MANIFEST.txt")
+    if not f then return nil end -- development copy
+    local lfs = require("libs/libkoreader-lfs")
+    local missing, wrong, total = {}, 0, 0
+    for line in f:lines() do
+        local size, rel = line:match("^(%d+)\t(.+)$")
+        if size then
+            total = total + 1
+            local actual = lfs.attributes(self.path .. "/" .. rel, "size")
+            if not actual then
+                missing[#missing + 1] = rel
+            elseif actual ~= tonumber(size) then
+                wrong = wrong + 1
+                missing[#missing + 1] = rel .. " (incomplete)"
+            end
+        end
+    end
+    f:close()
+    if #missing == 0 then
+        self.files_ok = true
+        return nil
+    end
+    local examples = {}
+    for i = 1, math.min(3, #missing) do examples[i] = "• " .. missing[i] end
+    return string.format(_("%d of %d files didn't copy to the Kindle (%d incomplete), for example:\n%s\n\nCopy the btmedia.koplugin folder again (over USB if a file manager was used)."),
+        #missing, total, wrong, table.concat(examples, "\n"))
+end
+
+--- The last lines of the service's error output, for the screen.
+function MediaRemote:lastError()
+    local f = io.open(self.path .. "/data/stdout.log")
+    if not f then return nil end
+    local lines = {}
+    for line in f:lines() do
+        if line:match("%S") and not line:match("Unsupported command") and not line:match("^%s") then
+            lines[#lines + 1] = line
+        end
+    end
+    f:close()
+    return lines[#lines]
+end
+
 function MediaRemote:open()
+    local problem = self:checkFiles()
+    if problem then
+        UIManager:show(InfoMessage:new { text = problem })
+        return
+    end
     local running = Service.sh(self.path, "status"):match("^running")
     if not running then self:startService() end
     UIManager:show(Remote:new { plugin = self })

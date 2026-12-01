@@ -13,6 +13,7 @@ from bumble.controller import Controller
 from bumble.core import PhysicalTransport
 from bumble.device import Device
 from bumble.host import Host
+from bumble.keys import MemoryKeyStore
 from bumble.link import LocalLink
 from bumble.transport.common import AsyncPipeSink
 
@@ -29,6 +30,7 @@ PLAYLIST = [
 def emulated_device(link: LocalLink, address: str, name: str) -> Device:
     controller = Controller(name, link=link, public_address=address)
     device = Device(name=name, address=hci.Address(address), host=Host(controller, AsyncPipeSink(controller)))
+    device.keystore = MemoryKeyStore()
     device.classic_enabled = True
     device.le_enabled = False
     return device
@@ -91,6 +93,8 @@ class Phone:
         await self.device.power_on()
 
     async def connect(self, address: str = KINDLE):
+        """Connects to the Kindle (during its pairing mode: Bumble's emulated
+        controllers don't do classic pairing itself)."""
         return await self.device.connect(address, transport=PhysicalTransport.BR_EDR)
 
     def on_key(self, key) -> None:

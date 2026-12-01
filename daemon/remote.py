@@ -93,17 +93,22 @@ def sdp_records() -> dict:
     }
 
 
-class AutoAccept(pairing.PairingDelegate):
-    """Headphone-style "just works" pairing: no PIN, accept every request."""
+class PairingWindow(pairing.PairingDelegate):
+    """Headphone-style "just works" pairing (no PIN), but only while pairing
+    mode is on: at other times new pairings are refused."""
 
-    def __init__(self) -> None:
+    def __init__(self, remote: "MediaRemote") -> None:
         super().__init__(io_capability=pairing.PairingDelegate.NO_OUTPUT_NO_INPUT)
+        self.remote = remote
 
     async def accept(self) -> bool:
-        return True
+        ok = bool(self.remote.state["discoverable"])
+        if not ok:
+            log.info("pairing refused: not in pairing mode")
+        return ok
 
     async def confirm(self, auto: bool = False) -> bool:
-        return True
+        return await self.accept()
 
 
 class VolumeDelegate(avrcp.Delegate):
@@ -161,7 +166,7 @@ class MediaRemote:
         d.class_of_device = CLASS_OF_DEVICE
         d.sdp_service_records = sdp_records()
         d.pairing_config_factory = lambda connection: pairing.PairingConfig(
-            sc=True, mitm=False, bonding=True, delegate=AutoAccept()
+            sc=True, mitm=False, bonding=True, delegate=PairingWindow(self)
         )
         listener = avdtp.Listener.for_device(d)
         listener.on(listener.EVENT_CONNECTION, self._on_avdtp_server)
@@ -194,9 +199,22 @@ class MediaRemote:
 
     # -- connections --------------------------------------------------------------
 
+    async def is_paired(self, address) -> bool:
+        keystore = self.device.keystore
+        if keystore is None:
+            return False
+        name = str(address).split("/")[0]
+        for key, _ in await keystore.get_all():
+            if key.split("/")[0] == name:
+                return True
+        return False
+
     def _on_connection(self, connection: Connection) -> None:
         if connection.transport != core.PhysicalTransport.BR_EDR:
             return
+        if not self.state["discoverable"]:
+            # outside pairing mode only paired devices may stay connected
+            self._spawn(self._check_known(connection))
         log.info("connection from %s", connection.peer_address)
         self.connection = connection
         self.state["phase"] = "connected"
@@ -205,6 +223,14 @@ class MediaRemote:
         self.changed()
         connection.on(connection.EVENT_DISCONNECTION, lambda reason: self._on_disconnection(connection))
         self._spawn(self._after_connect(connection))
+
+    async def _check_known(self, connection: Connection) -> None:
+        if not await self.is_paired(connection.peer_address):
+            log.info("unknown device %s outside pairing mode: disconnecting", connection.peer_address)
+            try:
+                await connection.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_disconnection(self, connection: Connection) -> None:
         if connection is not self.connection:
