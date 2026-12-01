@@ -75,6 +75,7 @@ class PhoneDelegate(avrcp.Delegate):
 class PhoneProtocol(avrcp.Protocol):
     """Bumble's target doesn't answer GetElementAttributes: the phone does."""
 
+    drop = 0
     track = {"title": "Clair de lune", "artist": "Debussy", "album": "Suite bergamasque", "ms": "301000"}
 
     def _on_command_pdu(self, pdu_id, pdu):
@@ -92,6 +93,10 @@ class PhoneProtocol(avrcp.Protocol):
             return
         if isinstance(command, avrcp.GetPlayStatusCommand):  # with a position
             label = self.receive_command_state.transaction_label
+            if PhoneProtocol.drop > 0:  # a lost answer
+                PhoneProtocol.drop -= 1
+                self.receive_command_state = None
+                return
             d = self.delegate
             self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
                                      avrcp.GetPlayStatusResponse(song_length=int(self.track["ms"]), song_position=d.now(),
@@ -123,6 +128,7 @@ import logging
 logging.basicConfig(level=os.environ.get("LOG", "WARNING"))
 
 async def main(audio):
+    PhoneProtocol.drop = 0
     PhoneProtocol.track = {"title": "Clair de lune", "artist": "Debussy", "album": "Suite bergamasque", "ms": "301000"}
     link = LocalLink()
     kindle = make_device(link, KINDLE, "Kindle Remote")
@@ -213,6 +219,14 @@ async def main(audio):
         print("  silent song change + pause seen in %.1f s" % (time.time() - t0))
         delegate.set_playing(True)
         await wait_for(lambda: remote.state["status"] == "playing", "silent play", 4)
+        # the phone loses answers: requests time out, then everything carries on
+        PhoneProtocol.drop = 3
+        await wait_for(lambda: PhoneProtocol.drop == 0, "answers dropped", 15)
+        delegate.set_playing(False)
+        await wait_for(lambda: remote.state["status"] == "paused", "polling recovers after lost answers", 10)
+        n = len(delegate.keys)
+        assert await remote.command("next") == "" and len(delegate.keys) == n + 1, "keys still work"
+        delegate.set_playing(True)
 
     # the phone changes track and pauses: the Kindle follows
     PhoneProtocol.track = {"title": "Gymnopédie No. 1", "artist": "Satie", "album": "", "ms": "185000"}

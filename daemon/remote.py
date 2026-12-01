@@ -162,6 +162,9 @@ class MediaRemote:
         # Android reports "paused" to anything that isn't its audio device:
         # whether the position moves tells us instead
         self.last_position: tuple[int, float] | None = None
+        self.still_since: float | None = None
+        self.hold_until = 0.0  # shows a pressed play/pause until then
+        self.keys_retry_at = 0.0
         self.state = {
             "phase": "starting",      # starting | ready | connecting | connected | error
             "discoverable": False,
@@ -351,9 +354,12 @@ class MediaRemote:
         self._spawn(self._session())
 
     async def _session(self) -> None:
-        """Reads the track, then registers for changes one at a time."""
+        """Reads the track, then (as headphones) registers for changes one at
+        a time. As a plain remote it only polls: Android says "paused" to it
+        anyway, and notification re-registrations interleaved with the polls
+        can make Bumble lose an answer."""
         await self._refresh()
-        for watch in (self._watch_status, self._watch_track):
+        for watch in (self._watch_status, self._watch_track) if self.audio else ():
             ready = asyncio.Event()
             self._spawn(watch(ready))
             try:
@@ -370,8 +376,7 @@ class MediaRemote:
     async def _refresh(self) -> None:
         """Reads the track's details and the play status."""
         try:
-            async with self.io:
-                attrs = await self.avrcp.get_element_attributes(0, ATTRS)
+            attrs = await self._ask(lambda: self.avrcp.get_element_attributes(0, ATTRS))
             values = {a.attribute_id: a.attribute_value for a in attrs}
             self.state["title"] = values.get(avrcp.MediaAttributeId.TITLE, "")
             self.state["artist"] = values.get(avrcp.MediaAttributeId.ARTIST_NAME, "")
@@ -387,8 +392,7 @@ class MediaRemote:
 
     async def _read_play_status(self) -> None:
         try:
-            async with self.io:
-                st = await self.avrcp.get_play_status()
+            st = await self._ask(self.avrcp.get_play_status)
             status = PLAY_STATUS.get(st.play_status, "unknown")
             if st.song_length not in (0, 0xFFFFFFFF):
                 self.state["duration_ms"] = st.song_length
@@ -402,17 +406,24 @@ class MediaRemote:
 
     def _infer(self, status: str, position: int) -> str:
         """As a plain remote, "paused" may be untrue (Android): if the
-        position moved since the last reading, it's playing."""
-        if self.audio or status == "playing":
-            self.last_position = (position, time.time())
-            return status
+        position moved since the last reading, it's playing. Paused only
+        after it stood still for 2 s (one late reading isn't a pause), and a
+        button just pressed wins for 3 s."""
         now = time.time()
+        if self.audio or status == "playing":
+            self.last_position = (position, now)
+            self.still_since = None
+            return status
         last, self.last_position = self.last_position, (position, now)
-        if last is None or now - last[1] < 0.7:
-            # too soon to tell: keep what we showed
-            return self.state["status"] if self.state["status"] != "unknown" else status
-        moved = position - last[0]
-        return "playing" if moved >= 300 else status
+        shown = self.state["status"] if self.state["status"] != "unknown" else status
+        if now < self.hold_until or last is None or now - last[1] < 0.7:
+            return shown
+        if position - last[0] >= 300:
+            self.still_since = None
+            return "playing"
+        if self.still_since is None:
+            self.still_since = last[1]
+        return status if now - self.still_since >= 2.0 else shown
 
     async def _watch_status(self, ready: asyncio.Event) -> None:
         try:
@@ -452,12 +463,36 @@ class MediaRemote:
                 self.changed()
 
     async def press(self, key) -> None:
+        await self._ask(lambda: self.avrcp.send_key_event(key, True))
+        await self._ask(lambda: self.avrcp.send_key_event(key, False))
+
+    async def _ask(self, request, timeout: float = 3.0):
+        """One AVRCP request at a time, never waiting forever: Bumble has no
+        timeout, and a lost answer would otherwise block every request after."""
         async with self.io:
-            await self.avrcp.send_key_event(key, True)
-            await self.avrcp.send_key_event(key, False)
+            try:
+                return await asyncio.wait_for(request(), timeout)
+            except asyncio.TimeoutError:
+                log.info("AVRCP request got no answer: freeing its slot")
+                self._free_lost_requests()
+                raise
+
+    def _free_lost_requests(self) -> None:
+        for pending in list(getattr(self.avrcp, "pending_commands", {}).values()):
+            if pending.response.done():  # cancelled by the timeout
+                try:
+                    self.avrcp.recycle_pending_command(pending)
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def command(self, name: str) -> str:
         """play_pause | play | pause | next | previous | volume_up | volume_down"""
+        if self.keys and not self.keys.ready and self.connection and time.time() > self.keys_retry_at:
+            self.keys_retry_at = time.time() + 30
+            try:  # the phone may have closed them
+                await asyncio.wait_for(self.keys.open(self.connection), 4)
+            except asyncio.TimeoutError:
+                pass
         if self.keys and self.keys.ready:
             return await self._hid_command(name)
         if not self.avrcp_started:
@@ -497,9 +532,9 @@ class MediaRemote:
             return "Unknown command: " + name
         if key == "play_pause":
             self.state["status"] = "playing" if want == "play" else "paused"
-            self.last_position = None
-            self.changed()
-            self._spawn(self._after_key(1.5))
+            self.last_position, self.still_since = None, None
+            self.hold_until = time.time() + 3
+            self.changed()  # the position polls confirm it
         elif key in ("next", "previous"):
             self._spawn(self._after_key(1.0, track=True))
         return ""
@@ -510,11 +545,6 @@ class MediaRemote:
             return
         if track:
             await self._refresh()
-        else:
-            await self._read_play_status()  # starts the position comparison
-            await asyncio.sleep(1.5)
-            await self._read_play_status()
-            self.changed()
 
     # -- tasks ------------------------------------------------------------------
 

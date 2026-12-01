@@ -480,6 +480,8 @@ end
 --- Flashes the button (inverted), then does what it says.
 function Remote:press(h)
     self.pressed = h
+    -- "fast" suits the flash (pure black and white); the redraw after the
+    -- command cleans it up
     UIManager:setDirty(self, function() return "fast", Geom:new { x = h.x, y = h.y, w = h.w, h = h.h } end)
     UIManager:scheduleIn(0.12, function()
         self.pressed = nil
@@ -491,7 +493,10 @@ end
 function Remote:refresh(full)
     if self.closed then return end
     -- a new song: a full refresh clears e-ink ghosting
-    if self.last_title ~= self.state.title then full, self.last_title = full or self.last_title ~= nil, self.state.title end
+    local title = self.state.title
+    if title and title ~= "" and title ~= self.last_title then
+        full, self.last_title = full or self.last_title ~= nil, title
+    end
     self:build()
     UIManager:setDirty(self, function() return full and "full" or "ui", self.dimen end)
 end
@@ -520,9 +525,16 @@ function Remote:position()
 end
 
 function Remote:setState(state)
+    local old, shown = self.state, self.received_at and self:position()
     self.state = state
     self.received_at = now()
     self.error, self.fails = nil, 0
+    -- keep the clock smooth: the phone's position comes a little late or early
+    -- each time; small differences aren't worth a jump (a seek still is)
+    if shown and state.status == "playing" and old.status == "playing" and old.title == state.title
+        and math.abs((state.position_ms or 0) - shown) < 2500 then
+        state.position_ms = shown
+    end
 end
 
 --- Reads whatever the service has pushed on the watch connection (never waits).
@@ -591,7 +603,8 @@ function Remote:poll()
         self:closeWatch()  -- it sends at least every 5 s: start over
     end
     self:tick()
-    self.poller = function() self:poll() end
+    if self.poller then UIManager:unschedule(self.poller) end  -- only ever one loop
+    self.poller = self.poller or function() self:poll() end
     UIManager:scheduleIn(self.watch and 0.5 or 1, self.poller)
 end
 
@@ -602,12 +615,14 @@ function Remote:tick()
     elseif self.progress_rect and math.floor(self:position() / 1000) ~= self.shown_second then
         local rect = self.progress_rect
         self:build()
-        UIManager:setDirty(self, function() return "fast", rect end)
+        -- "ui", not "fast": fast updates are black and white only and leave the
+        -- grey track and soft edges half drawn
+        UIManager:setDirty(self, function() return "ui", rect end)
     end
 end
 
 function Remote:send(cmd)
-    local reply, err = Service.call(cmd, 5)
+    local reply, err = Service.call(cmd, 3)
     if not reply then
         UIManager:show(InfoMessage:new { text = _("Couldn't reach the Bluetooth service: ") .. tostring(err), timeout = 3 })
         return
