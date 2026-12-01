@@ -15,7 +15,9 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "daemon"))
 
-from bumble import avrcp, hci
+import time
+
+from bumble import avrcp, hci, hid
 from bumble.controller import Controller
 from bumble.core import PhysicalTransport
 from bumble.device import Device
@@ -30,17 +32,44 @@ KINDLE, PHONE = "F0:F0:F0:F0:F0:01", "F0:F0:F0:F0:F0:02"
 
 
 class PhoneDelegate(avrcp.Delegate):
-    def __init__(self):
+    """android: like Android to a device that isn't its audio output: always
+    says "paused" (the position still moves) and ignores keys but PLAY."""
+
+    def __init__(self, android=False):
         super().__init__(supported_events=[avrcp.EventId.PLAYBACK_STATUS_CHANGED, avrcp.EventId.TRACK_CHANGED])
         self.keys = []
+        self.android = android
         self.status = avrcp.PlayStatus.PLAYING
+        self.position, self.since = 0, time.time()
+
+    def set_playing(self, playing):
+        self.position = self.now()
+        self.since = time.time()
+        self.status = avrcp.PlayStatus.PLAYING if playing else avrcp.PlayStatus.PAUSED
+
+    def now(self):
+        if self.status != avrcp.PlayStatus.PLAYING:
+            return self.position
+        return self.position + int((time.time() - self.since) * 1000)
+
+    def reported(self):
+        return avrcp.PlayStatus.PAUSED if self.android else self.status
+
+    def on_hid(self, pdu):
+        # a SendData input report: header, report id, key bits
+        bits = pdu[2]
+        for i, name in enumerate(["play_pause", "next", "previous", "volume_up", "volume_down"]):
+            if bits & (1 << i):
+                self.keys.append("HID " + name)
+                if name == "play_pause":
+                    self.set_playing(self.status != avrcp.PlayStatus.PLAYING)
 
     async def on_key_event(self, key, pressed, data):
         if pressed:
             self.keys.append(key.name)
 
     async def get_playback_status(self):
-        return self.status
+        return self.reported()
 
 
 class PhoneProtocol(avrcp.Protocol):
@@ -60,6 +89,14 @@ class PhoneProtocol(avrcp.Protocol):
             self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
                                      avrcp.GetElementAttributesResponse(attrs))
             self.receive_command_state = None  # as Bumble's own handler does
+            return
+        if isinstance(command, avrcp.GetPlayStatusCommand):  # with a position
+            label = self.receive_command_state.transaction_label
+            d = self.delegate
+            self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
+                                     avrcp.GetPlayStatusResponse(song_length=301000, song_position=d.now(),
+                                                                 play_status=d.reported()))
+            self.receive_command_state = None
             return
         super()._on_command_pdu(pdu_id, pdu)
 
@@ -101,9 +138,12 @@ async def main(audio):
     has_sink = R.A2DP_SINK_HANDLE in kindle.sdp_service_records
     assert has_sink == audio, "an audio sink only when acting as headphones"
 
-    delegate = PhoneDelegate()
+    delegate = PhoneDelegate(android=not audio)
     phone_avrcp = PhoneProtocol(delegate)
     phone_avrcp.listen(phone)
+    phone_hid = hid.Host(phone)
+    phone_hid.on(phone_hid.EVENT_INTERRUPT_DATA, delegate.on_hid)
+    assert (R.HID_HANDLE in kindle.sdp_service_records) == (not audio), "media keys only as a remote"
     await phone.power_on()
 
     # outside pairing mode an unknown device is disconnected, and can't pair
@@ -128,28 +168,47 @@ async def main(audio):
     await wait_for(lambda: remote.state["title"] == "Clair de lune", "track info")
     s = remote.snapshot()
     assert s["artist"] == "Debussy" and s["album"] == "Suite bergamasque" and s["duration_ms"] == 301000, s
-    assert s["status"] == "playing", s
     await wait_for(lambda: not remote.state["discoverable"], "pairing mode to time out", 3)
     assert not await window.accept(), "pairing refused once pairing mode ends"
 
-    # play/pause toggles on the current state
-    assert await remote.command("play_pause") == ""
-    await wait_for(lambda: "PAUSE" in delegate.keys, "PAUSE key")
-    assert remote.state["status"] == "paused"
-    assert await remote.command("play_pause") == ""
-    await wait_for(lambda: "PLAY" in delegate.keys, "PLAY key")
-    await remote.command("next"); await remote.command("previous")
-    await wait_for(lambda: "FORWARD" in delegate.keys and "BACKWARD" in delegate.keys, "next/previous keys")
-
-    # without absolute volume, volume goes as key presses
-    await remote.command("volume_up")
-    await wait_for(lambda: "VOLUME_UP" in delegate.keys, "VOLUME_UP key")
+    if audio:
+        assert s["status"] == "playing", s
+        # play/pause toggles on the current state
+        assert await remote.command("play_pause") == ""
+        await wait_for(lambda: "PAUSE" in delegate.keys, "PAUSE key")
+        assert remote.state["status"] == "paused"
+        assert await remote.command("play_pause") == ""
+        await wait_for(lambda: "PLAY" in delegate.keys, "PLAY key")
+        await remote.command("next"); await remote.command("previous")
+        await wait_for(lambda: "FORWARD" in delegate.keys and "BACKWARD" in delegate.keys, "next/previous keys")
+        # without absolute volume, volume goes as key presses
+        await remote.command("volume_up")
+        await wait_for(lambda: "VOLUME_UP" in delegate.keys, "VOLUME_UP key")
+    else:
+        # the Kindle opened the HID channels itself (a real phone does it after pairing)
+        await wait_for(lambda: remote.keys.ready, "media keys")
+        # the phone says "paused", but the position moves: it's playing
+        await wait_for(lambda: remote.state["status"] == "playing", "playing worked out from the position", 8)
+        assert await remote.command("play_pause") == ""
+        await wait_for(lambda: "HID play_pause" in delegate.keys, "HID play/pause")
+        assert remote.state["status"] == "paused" and delegate.status == avrcp.PlayStatus.PAUSED
+        await asyncio.sleep(4)
+        assert remote.state["status"] == "paused", "stays paused: the position stopped"
+        assert await remote.command("pause") == "" and delegate.keys.count("HID play_pause") == 1, "already paused"
+        assert await remote.command("play_pause") == ""
+        assert delegate.status == avrcp.PlayStatus.PLAYING or await asyncio.sleep(0.5) is None
+        await asyncio.sleep(4)
+        assert remote.state["status"] == "playing", remote.state["status"]
+        for k in ("next", "previous", "volume_up", "volume_down"):
+            assert await remote.command(k) == ""
+        await wait_for(lambda: all("HID " + k in delegate.keys for k in ("next", "previous", "volume_up")), "HID keys")
+        assert not [k for k in delegate.keys if not k.startswith("HID")], "no AVRCP keys (Android ignores them)"
 
     # the phone changes track and pauses: the Kindle follows
     PhoneProtocol.track = {"title": "Gymnopédie No. 1", "artist": "Satie", "album": "", "ms": "185000"}
     phone_avrcp.notify_track_changed(2)
     await wait_for(lambda: remote.state["title"] == "Gymnopédie No. 1", "track change")
-    delegate.status = avrcp.PlayStatus.PAUSED
+    delegate.set_playing(False)
     phone_avrcp.notify_playback_status_changed(avrcp.PlayStatus.PAUSED)
     await wait_for(lambda: remote.state["status"] == "paused", "status change")
 
@@ -165,6 +224,11 @@ async def main(audio):
     await wait_for(lambda: remote.state["control"], "paired phone reconnects")
     await asyncio.sleep(1)
     assert remote.state["phase"] == "connected", "a paired device stays connected"
+    if not audio:
+        await wait_for(lambda: remote.keys.ready, "media keys after reconnecting")
+        n = len(delegate.keys)
+        await remote.command("next")
+        await wait_for(lambda: len(delegate.keys) > n and delegate.keys[-1] == "HID next", "keys work again")
     print("REMOTE TEST PASSED (%d state updates)" % len(states))
 
 

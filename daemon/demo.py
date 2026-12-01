@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 
-from bumble import avc, avrcp, hci
+from bumble import avc, avrcp, hci, hid
 from bumble.controller import Controller
 from bumble.core import PhysicalTransport
 from bumble.device import Device
@@ -80,6 +80,8 @@ class Phone:
     def __init__(self, link: LocalLink) -> None:
         self.device = emulated_device(link, PHONE, "Demo phone")
         self.avrcp = PhoneProtocol(self)
+        self.hid = hid.Host(self.device)  # media keys from the Kindle
+        self.hid.on(self.hid.EVENT_INTERRUPT_DATA, self.on_hid)
         self.index = 0
         self.playing = True
         self.keys: list[str] = []
@@ -96,6 +98,15 @@ class Phone:
         """Connects to the Kindle (during its pairing mode: Bumble's emulated
         controllers don't do classic pairing itself)."""
         return await self.device.connect(address, transport=PhysicalTransport.BR_EDR)
+
+    def on_hid(self, pdu: bytes) -> None:
+        bits = pdu[2] if len(pdu) > 2 else 0
+        if bits & 1:
+            self.on_key(KEY.PAUSE if self.playing else KEY.PLAY)
+        if bits & 2:
+            self.on_key(KEY.FORWARD)
+        if bits & 4:
+            self.on_key(KEY.BACKWARD)
 
     def on_key(self, key) -> None:
         self.keys.append(key.name)

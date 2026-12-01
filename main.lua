@@ -1,9 +1,9 @@
 --[[
 Media remote: control music on a phone or PC over Bluetooth.
 
-The Kindle pairs with the phone/PC as headphones and uses AVRCP (the remote
-control part of Bluetooth audio) to send play/pause/next/previous/volume and
-read the current track. The Bluetooth work is done by a small service
+The Kindle pairs with the phone/PC as a media remote: keyboard media keys
+(Bluetooth HID) for play/pause/next/previous/volume, and AVRCP (the remote
+control part of Bluetooth audio) to read the current track. The Bluetooth work is done by a small service
 (daemon/, Google Bumble on a bundled Python in runtime/), started by run.sh;
 this file is the screen, talking to it on 127.0.0.1:47321 (JSON lines).
 
@@ -313,7 +313,7 @@ local MediaRemote = WidgetContainer:extend {
 
 First time: tap ☰ › Pair a device, then on your phone or PC open Bluetooth settings and choose “Kindle Remote”. After that the Kindle reconnects by itself when you open Media remote.
 
-Your phone or PC sees the Kindle as a Bluetooth remote control. If the buttons or song info don't work with your device, try ☰ › Show as headphones: then it pairs as headphones instead, which more devices accept, but the phone may move its sound to the Kindle when you press a button (the Kindle never plays it). After switching, forget “Kindle Remote” on the phone and pair again.
+Your phone or PC sees the Kindle as a Bluetooth remote control. The buttons work like a keyboard's media keys. If the buttons or song info don't work with your device, try ☰ › Show as headphones: then it pairs as headphones instead, which more devices accept, but the phone may move its sound to the Kindle when you press a button (the Kindle never plays it). After switching, forget “Kindle Remote” on the phone and pair again.
 
 While Media remote's Bluetooth is on, the Kindle's own Bluetooth (audiobooks, VoiceView) is off. ☰ › Stop Bluetooth and close gives it back. It also stops by itself when KOReader quits.
 

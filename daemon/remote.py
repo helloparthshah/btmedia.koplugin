@@ -23,6 +23,8 @@ import time
 from bumble import a2dp, avc, avdtp, avrcp, core, hci, pairing
 from bumble.device import Connection, Device
 
+from hidkeys import HID_HANDLE, MediaKeys, sdp_record as hid_sdp_record
+
 log = logging.getLogger("btmedia.remote")
 
 # Class of device: Audio/Video, Headphones (major 0x04, minor 0x06), with the
@@ -84,10 +86,12 @@ def sdp_records(audio: bool = True) -> dict:
     """AVRCP controller (to control the player), and with `audio` also an A2DP
     sink + AVRCP target (category 2, "amplifier": absolute volume)."""
     if not audio:
+        # a plain remote: AVRCP for the song, HID media keys for the buttons
         return {
             AVRCP_CONTROLLER_HANDLE: avrcp.ControllerServiceSdpRecord(
                 AVRCP_CONTROLLER_HANDLE
             ).to_service_attributes(),
+            HID_HANDLE: hid_sdp_record(),
         }
     return {
         A2DP_SINK_HANDLE: a2dp.make_audio_sink_service_sdp_records(A2DP_SINK_HANDLE),
@@ -154,6 +158,10 @@ class MediaRemote:
         self.avrcp = avrcp.Protocol(self.delegate)
         # Bumble can't take AVRCP requests interleaved: one at a time
         self.io = asyncio.Lock()
+        self.keys: MediaKeys | None = None  # HID media keys (remote mode)
+        # Android reports "paused" to anything that isn't its audio device:
+        # whether the position moves tells us instead
+        self.last_position: tuple[int, float] | None = None
         self.state = {
             "phase": "starting",      # starting | ready | connecting | connected | error
             "discoverable": False,
@@ -183,6 +191,8 @@ class MediaRemote:
         if self.audio:
             listener = avdtp.Listener.for_device(d)
             listener.on(listener.EVENT_CONNECTION, self._on_avdtp_server)
+        else:
+            self.keys = MediaKeys(d)
         self.avrcp.listen(d)
         self.avrcp.on(self.avrcp.EVENT_START, self._on_avrcp_start)
         self.avrcp.on(self.avrcp.EVENT_STOP, self._on_avrcp_stop)
@@ -267,6 +277,10 @@ class MediaRemote:
         # phones usually open AVRCP themselves once audio is set up; if not, we do
         # (as a plain remote nothing else will open it, so don't wait long)
         await asyncio.sleep(3 if self.audio else 1)
+        if self.keys and connection is self.connection and not self.keys.ready:
+            await asyncio.sleep(1)  # a host that just paired opens them itself
+            if connection is self.connection and not self.keys.ready:
+                await self.keys.open(connection)
         if connection is self.connection and not self.avrcp_started:
             try:
                 await self.avrcp.connect(connection)
@@ -375,20 +389,35 @@ class MediaRemote:
         try:
             async with self.io:
                 st = await self.avrcp.get_play_status()
-            self.state["status"] = PLAY_STATUS.get(st.play_status, "unknown")
+            status = PLAY_STATUS.get(st.play_status, "unknown")
             if st.song_length not in (0, 0xFFFFFFFF):
                 self.state["duration_ms"] = st.song_length
             if st.song_position != 0xFFFFFFFF:
+                status = self._infer(status, st.song_position)
                 self.state["position_ms"] = st.song_position
                 self.state["position_at"] = time.time()
+            self.state["status"] = status
         except Exception as e:  # noqa: BLE001
             log.info("play status: %s", e)
+
+    def _infer(self, status: str, position: int) -> str:
+        """As a plain remote, "paused" may be untrue (Android): if the
+        position moved since the last reading, it's playing."""
+        if self.audio or status == "playing":
+            self.last_position = (position, time.time())
+            return status
+        now = time.time()
+        last, self.last_position = self.last_position, (position, now)
+        if last is None or now - last[1] < 1.0:
+            # too soon to tell: keep what we showed
+            return self.state["status"] if self.state["status"] != "unknown" else status
+        moved = position - last[0]
+        return "playing" if moved >= 500 else status
 
     async def _watch_status(self, ready: asyncio.Event) -> None:
         try:
             async for status in self.avrcp.monitor_playback_status():
                 ready.set()
-                self.state["status"] = PLAY_STATUS.get(status, "unknown")
                 await self._read_play_status()
                 self.changed()
         except Exception as e:  # noqa: BLE001
@@ -409,8 +438,9 @@ class MediaRemote:
     async def _poll_position(self) -> None:
         """Some players never send position updates: ask now and then."""
         while self.avrcp_started:
-            await asyncio.sleep(10)
-            if self.state["status"] == "playing":
+            # as a plain remote the position is how we know it's playing
+            await asyncio.sleep(10 if self.audio else 3)
+            if self.state["status"] == "playing" or not self.audio:
                 await self._read_play_status()
                 self.changed()
 
@@ -421,6 +451,8 @@ class MediaRemote:
 
     async def command(self, name: str) -> str:
         """play_pause | play | pause | next | previous | volume_up | volume_down"""
+        if self.keys and self.keys.ready:
+            return await self._hid_command(name)
         if not self.avrcp_started:
             return "Not connected to a player."
         if name == "play_pause":
@@ -445,6 +477,37 @@ class MediaRemote:
                 await self.press(KEY.VOLUME_UP if step > 0 else KEY.VOLUME_DOWN)
             return ""
         return "Unknown command: " + name
+
+    async def _hid_command(self, name: str) -> str:
+        key = {"play": "play_pause", "pause": "play_pause"}.get(name, name)
+        if key == "play_pause":
+            # flip what we show now; the position confirms it shortly
+            want = "play" if name == "play" else "pause" if name == "pause" else (
+                "pause" if self.state["status"] == "playing" else "play")
+            if (want == "play") == (self.state["status"] == "playing"):
+                return ""  # already so (a toggle would undo it)
+        if not await self.keys.press(key):
+            return "Unknown command: " + name
+        if key == "play_pause":
+            self.state["status"] = "playing" if want == "play" else "paused"
+            self.last_position = None
+            self.changed()
+            self._spawn(self._after_key(1.5))
+        elif key in ("next", "previous"):
+            self._spawn(self._after_key(1.0, track=True))
+        return ""
+
+    async def _after_key(self, delay: float, track: bool = False) -> None:
+        await asyncio.sleep(delay)
+        if not self.avrcp_started:
+            return
+        if track:
+            await self._refresh()
+        else:
+            await self._read_play_status()  # starts the position comparison
+            await asyncio.sleep(1.5)
+            await self._read_play_status()
+            self.changed()
 
     # -- tasks ------------------------------------------------------------------
 

@@ -1,13 +1,18 @@
 # Media remote (test build): control music over Bluetooth from KOReader
 
-Pairs the Kindle with your phone or PC **as Bluetooth headphones** and uses
-AVRCP (the remote-control part of Bluetooth audio, as car stereos do) to:
+Pairs the Kindle with your phone or PC as a **Bluetooth media remote**:
 
-- play / pause, next, previous, volume up / down
-- show the title, artist, album, length and play state, following track changes
+- buttons are keyboard media keys (Bluetooth HID): play / pause, next,
+  previous, volume. Android only obeys AVRCP keys from its audio device, but
+  media keys from any keyboard.
+- the song comes over AVRCP (the remote-control part of Bluetooth audio, as car
+  stereos use): title, artist, album, length, following track changes. Android
+  always says "paused" to a non-audio device, so playing/paused is worked out
+  from whether the position moves.
 
-No app is needed on the phone or PC. The audio the phone sends to the "headphones"
-is thrown away: switch the sound output back to your speakers if it goes quiet.
+No app is needed on the phone or PC, and the sound stays where it is.
+"Show as headphones" (☰) pairs as headphones instead (A2DP + AVRCP keys) for
+devices that refuse the above; then the phone may move its sound to the Kindle.
 
 **Test build for a Kindle Paperwhite 6 (MediaTek Bluetooth). Not published.**
 
@@ -15,7 +20,8 @@ is thrown away: switch the sound output back to your speakers if it goes quiet.
 
 - `main.lua`: the KOReader screen (Tools › Media remote).
 - `daemon/`: a small service in Python using Google Bumble (Apache-2.0), a full
-  Bluetooth host stack. `remote.py` is the headphones + AVRCP controller,
+  Bluetooth host stack. `remote.py` is the AVRCP controller (and optional headphones),
+  `hidkeys.py` the media keys,
   `kindle.py` borrows the chip, `main.py` serves the screen on 127.0.0.1:47321.
 - `runtime/`: Python 3.12 for ARM (armhf) with its own loader and libraries
   (from Ubuntu 24.04 packages), plus Bumble and cryptography. Built by
