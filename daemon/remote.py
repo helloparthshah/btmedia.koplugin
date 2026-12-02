@@ -170,6 +170,10 @@ class MediaRemote:
         self.ticks: list[float] = []   # gaps between saves that kept pace with time
         self.in_a_row = 0
         self.hold_until = 0.0  # shows a pressed play/pause until then
+        # A device that has said "playing" tells the truth (Android never does
+        # to a plain remote): it gets notifications and slow polls instead
+        self.honest = False
+        self.notified: set[str] = set()  # the notifications it does send
         self.peer_class: dict[str, int] = {}  # Bluetooth class of device, by address
         self.keys_retry_at = 0.0
         self.state = {
@@ -298,6 +302,7 @@ class MediaRemote:
         self._cancel_tasks()
         self.avrcp_started = False
         self.raw, self.ticks, self.in_a_row = None, [], 0
+        self.honest, self.notified = False, set()
         self.state.update(control=False, status="unknown", title="", artist="", album="",
                           duration_ms=0, position_ms=0, position_at=0.0)
 
@@ -417,19 +422,25 @@ class MediaRemote:
         self._spawn(self._session())
 
     async def _session(self) -> None:
-        """Reads the track, then (as headphones) registers for changes one at
-        a time. As a plain remote it only polls: Android says "paused" to it
-        anyway, and notification re-registrations interleaved with the polls
-        can make Bumble lose an answer."""
+        """Reads the track and starts polling. Notifications too as headphones,
+        or once a device has shown it reports its state (see _on_position).
+        Android to a plain remote says "paused" whatever happens: only fast
+        polls tell anything there."""
         await self._refresh()
-        for watch in (self._watch_status, self._watch_track) if self.audio else ():
+        if self.audio:
+            await self._notifications()
+        self._spawn(self._poll_position())
+
+    async def _notifications(self) -> None:
+        """Registers for play state, song and position changes, one at a time."""
+        for watch in (self._watch_status, self._watch_track, self._watch_position):
             ready = asyncio.Event()
             self._spawn(watch(ready))
             try:
                 await asyncio.wait_for(ready.wait(), 5)
+                self.notified.add(watch.__name__)
             except asyncio.TimeoutError:
                 log.info("%s: no notifications from this player", watch.__name__)
-        self._spawn(self._poll_position())
 
     def _on_avrcp_stop(self) -> None:
         self.avrcp_started = False
@@ -500,7 +511,11 @@ class MediaRemote:
             if prev is None or abs(raw - prev - gap * 1000) > 1500:
                 log.info("position %s -> %s ms after %.1f s (said %s)", prev, raw, gap if prev is not None else 0, status)
             self.raw, self.raw_at = raw, now
-        if self.audio or status == "playing":
+        if status == "playing" and not (self.audio or self.honest):
+            log.info("it says when it's playing: notifications, fewer polls")
+            self.honest = True
+            self._spawn(self._notifications())
+        if self.audio or self.honest:
             if changed or status != "playing":
                 self._set_position(raw)
             return status
@@ -541,7 +556,12 @@ class MediaRemote:
         try:
             async for status in self.avrcp.monitor_playback_status():
                 ready.set()
-                await self._read_play_status()
+                new = PLAY_STATUS.get(status, "unknown")
+                if new != self.state["status"] and (self.audio or self.honest):
+                    self._set_position(self._here())  # the clock stops or starts here
+                    self.state["status"] = new
+                    self.changed()
+                await self._read_play_status()  # (and where it is)
                 self.changed()
         except Exception as e:  # noqa: BLE001
             log.info("status notifications ended: %s", e)
@@ -558,19 +578,41 @@ class MediaRemote:
         except Exception as e:  # noqa: BLE001
             log.info("track notifications ended: %s", e)
 
+    async def _watch_position(self, ready: asyncio.Event) -> None:
+        try:
+            async for ms in self.avrcp.monitor_playback_position(1):
+                ready.set()
+                if ms != 0xFFFFFFFF:
+                    self.state["status"] = self._on_position(self.state["status"], ms)
+                    self.changed()
+        except Exception as e:  # noqa: BLE001
+            log.info("position notifications ended: %s", e)
+
+    def _poll_every(self) -> float:
+        if self.audio:
+            return 5
+        if not self.honest:
+            return 1  # Android to a plain remote: only the position tells
+        # notifications for the state and the position: a slow re-sync will do
+        # (and spares slow answerers like Windows); without them, check often
+        pushed = {"_watch_status", "_watch_position"} <= self.notified
+        return 10 if pushed else 2
+
     async def _poll_position(self) -> None:
         """Some players never send position updates: ask now and then."""
         n = 0
         while self.avrcp_started:
             # (as a plain remote the position is how we know it's playing)
-            await asyncio.sleep(5 if self.audio else 1)
+            # (a device that reports its state also sends notifications: a
+            # slow re-sync is enough, and spares slow ones like Windows)
+            await asyncio.sleep(self._poll_every())
             n += 1
             if self.state["status"] == "playing" or not self.audio:
                 before = (self.state["duration_ms"], self.state["position_ms"])
                 await self._read_play_status()
                 length, pos = self.state["duration_ms"], self.state["position_ms"]
                 # a new song without a notification: another length, or back to the start
-                if n % 10 == 0 or length != before[0] or pos < before[1] - 3000:
+                if n % (2 if self.honest else 10) == 0 or length != before[0] or pos < before[1] - 3000:
                     await self._refresh()
                 self.changed()
 

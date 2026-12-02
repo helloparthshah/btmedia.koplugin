@@ -93,6 +93,8 @@ class PhoneProtocol(avrcp.Protocol):
     """Bumble's target doesn't answer GetElementAttributes: the phone does."""
 
     drop = 0
+    slow = 0.0
+    status_reads = 0
     track = {"title": "Clair de lune", "artist": "Debussy", "album": "Suite bergamasque", "ms": "301000"}
 
     def _on_command_pdu(self, pdu_id, pdu):
@@ -110,14 +112,19 @@ class PhoneProtocol(avrcp.Protocol):
             return
         if isinstance(command, avrcp.GetPlayStatusCommand):  # with a position
             label = self.receive_command_state.transaction_label
+            PhoneProtocol.status_reads += 1
             if PhoneProtocol.drop > 0:  # a lost answer
                 PhoneProtocol.drop -= 1
                 self.receive_command_state = None
                 return
             d = self.delegate
-            self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
-                                     avrcp.GetPlayStatusResponse(song_length=int(self.track["ms"]), song_position=d.reported_position(),
-                                                                 play_status=d.reported()))
+            response = avrcp.GetPlayStatusResponse(song_length=int(self.track["ms"]), song_position=d.reported_position(),
+                                                   play_status=d.reported())
+            send = lambda: self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE, response)
+            if PhoneProtocol.slow:  # answers late, like Windows sometimes
+                asyncio.get_running_loop().call_later(PhoneProtocol.slow, send)
+            else:
+                send()
             self.receive_command_state = None
             return
         super()._on_command_pdu(pdu_id, pdu)
@@ -399,6 +406,59 @@ async def two_devices():
     print("TWO DEVICES TEST PASSED")
 
 
+async def honest_slow_computer():
+    """A computer that says when it's playing (like Windows), answering slowly:
+    it gets notifications, and few polls."""
+    PhoneProtocol.drop, PhoneProtocol.slow = 0, 0.0
+    PhoneProtocol.track = {"title": "Clair de lune", "artist": "Debussy", "album": "", "ms": "301000"}
+    link = LocalLink()
+    kindle = make_device(link, KINDLE, "Kindle Remote")
+    pc = make_device(link, PHONE, "PC")
+    remote = R.MediaRemote(kindle)
+    remote.configure()
+    await kindle.power_on()
+    await remote.start()
+    delegate = PhoneDelegate(android=False)
+    proto = PhoneProtocol(delegate)
+    proto.listen(pc)
+    host = hid.Host(pc)
+    host.on(host.EVENT_INTERRUPT_DATA, delegate.on_hid)
+    await pc.power_on()
+    from bumble.keys import PairingKeys
+    await kindle.keystore.update(PHONE, PairingKeys(link_key=PairingKeys.Key(value=bytes(16))))
+    await pc.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: remote.state["control"] and remote.state["title"] == "Clair de lune", "connected")
+    await wait_for(lambda: remote.honest, "seen to report its state")
+    await asyncio.sleep(2)
+
+    # slow answers: few reads, and the buttons don't wait for them
+    PhoneProtocol.slow, PhoneProtocol.status_reads = 2.0, 0
+    await asyncio.sleep(10)
+    # (this one sends no position notifications: re-synced every 2 s, not 1 s,
+    # and never more than one question waiting)
+    assert PhoneProtocol.status_reads <= 4, ("polled too often", PhoneProtocol.status_reads)
+    t = time.time()
+    assert await remote.command("next") == ""
+    assert time.time() - t < 0.5, "a key doesn't wait for slow answers"
+
+    # paused on the computer: the notification says so at once
+    delegate.set_playing(False)
+    t = time.time()
+    proto.notify_playback_status_changed(avrcp.PlayStatus.PAUSED)
+    await wait_for(lambda: remote.state["status"] == "paused", "pause notified", 3)
+    print("  pause shown after %.1f s" % (time.time() - t))
+    await asyncio.sleep(3)  # (the late answer may correct the place a little)
+    here = remote.snapshot()["position_ms"]
+    assert abs(here - delegate.now()) < 1000, (here, delegate.now())
+    await asyncio.sleep(2)
+    assert remote.snapshot()["position_ms"] == here, "the clock stops while paused"
+    delegate.set_playing(True)
+    proto.notify_playback_status_changed(avrcp.PlayStatus.PLAYING)
+    await wait_for(lambda: remote.state["status"] == "playing", "play notified", 3)
+    PhoneProtocol.slow = 0.0
+    print("HONEST SLOW COMPUTER TEST PASSED")
+
+
 if __name__ == "__main__":
     for audio in (False, True):
         print("as headphones:" if audio else "as a remote control:")
@@ -407,3 +467,5 @@ if __name__ == "__main__":
     asyncio.run(event_saving_phone())
     print("two devices:")
     asyncio.run(two_devices())
+    print("a computer that reports its state, slowly:")
+    asyncio.run(honest_slow_computer())
