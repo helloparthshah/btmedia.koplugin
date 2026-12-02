@@ -346,9 +346,64 @@ async def event_saving_phone():
     print("EVENT-SAVING PHONE TEST PASSED")
 
 
+async def two_devices():
+    """One device at a time: a second is turned away, except in pairing mode,
+    where it takes over (and the first is let go)."""
+    PhoneProtocol.drop = 0
+    PhoneProtocol.track = {"title": "Clair de lune", "artist": "Debussy", "album": "", "ms": "301000"}
+    PC = "F0:F0:F0:F0:F0:03"
+    link = LocalLink()
+    kindle = make_device(link, KINDLE, "Kindle Remote")
+    remote = R.MediaRemote(kindle)
+    remote.configure()
+    await kindle.power_on()
+    await remote.start()
+    from bumble.keys import PairingKeys
+    devices = {}
+    for address, name in ((PHONE, "Phone"), (PC, "PC")):
+        dev = make_device(link, address, name)
+        delegate = PhoneDelegate()
+        proto = PhoneProtocol(delegate)
+        proto.listen(dev)
+        host = hid.Host(dev)
+        host.on(host.EVENT_INTERRUPT_DATA, delegate.on_hid)
+        await dev.power_on()
+        await kindle.keystore.update(address, PairingKeys(link_key=PairingKeys.Key(value=bytes(16))))
+        devices[name] = (dev, delegate)
+
+    phone, phone_keys = devices["Phone"]
+    pc, pc_keys = devices["PC"]
+    await phone.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: remote.state["control"] and remote.keys.ready, "phone connected")
+
+    # the PC wakes up and reconnects by itself: turned away, the phone stays
+    await pc.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: len(pc.connections) == 0, "PC turned away")
+    await asyncio.sleep(1.5)
+    assert remote.state["phase"] == "connected" and remote.state["peer"]["address"].startswith(PHONE)
+    assert remote.state["control"] and remote.keys.ready, "the phone's session untouched"
+    assert await remote.command("next") == ""
+    await wait_for(lambda: "HID next" in phone_keys.keys, "keys still go to the phone")
+    assert "HID next" not in pc_keys.keys
+
+    # in pairing mode the PC takes over: the phone is let go
+    await remote.set_discoverable(True, 30)
+    await pc.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: len(phone.connections) == 0, "phone let go")
+    await wait_for(lambda: remote.state["control"] and remote.keys.ready
+                   and remote.state["peer"]["address"].startswith(PC), "PC took over", 15)
+    assert remote.state["title"] == "Clair de lune"
+    n = len(pc_keys.keys)
+    assert await remote.command("previous") == ""
+    await wait_for(lambda: len(pc_keys.keys) > n and pc_keys.keys[-1] == "HID previous", "keys go to the PC now")
+    print("TWO DEVICES TEST PASSED")
+
+
 if __name__ == "__main__":
     for audio in (False, True):
         print("as headphones:" if audio else "as a remote control:")
         asyncio.run(main(audio))
     print("an Android phone whose player saves its place only on events:")
     asyncio.run(event_saving_phone())
+    print("two devices:")
+    asyncio.run(two_devices())

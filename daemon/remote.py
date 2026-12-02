@@ -261,17 +261,45 @@ class MediaRemote:
     def _on_connection(self, connection: Connection) -> None:
         if connection.transport != core.PhysicalTransport.BR_EDR:
             return
-        if not self.state["discoverable"]:
+        previous = self.connection
+        if previous is not None and previous is not connection:
+            # one device at a time (Bumble serves one AVRCP session): a new one
+            # takes over only in pairing mode, else it's turned away (a paired
+            # PC reconnects to its "keyboard" by itself whenever it wakes)
+            if not self.state["discoverable"]:
+                log.info("%s connected while %s is in use: turned away",
+                         connection.peer_address, previous.peer_address)
+                asyncio.ensure_future(self._drop(connection))
+                return
+            log.info("%s takes over from %s (pairing mode)", connection.peer_address, previous.peer_address)
+            self._end_session()
+        elif not self.state["discoverable"]:
             # outside pairing mode only paired devices may stay connected
             self._spawn(self._check_known(connection))
         log.info("connection from %s", connection.peer_address)
         self.connection = connection
+        if self.keys:
+            self.keys.current = connection
         self.state["phase"] = "connected"
         self.state["peer"] = {"address": str(connection.peer_address), "name": ""}
         self.state["message"] = ""
         self.changed()
         connection.on(connection.EVENT_DISCONNECTION, lambda reason: self._on_disconnection(connection))
-        self._spawn(self._after_connect(connection))
+        self._spawn(self._after_connect(connection, previous))
+
+    async def _drop(self, connection: Connection) -> None:
+        try:
+            await connection.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _end_session(self) -> None:
+        """Forgets the current device's session (tasks, AVRCP, track)."""
+        self._cancel_tasks()
+        self.avrcp_started = False
+        self.raw, self.ticks, self.in_a_row = None, [], 0
+        self.state.update(control=False, status="unknown", title="", artist="", album="",
+                          duration_ms=0, position_ms=0, position_at=0.0)
 
     async def _check_known(self, connection: Connection) -> None:
         if not await self.is_paired(connection.peer_address):
@@ -286,13 +314,20 @@ class MediaRemote:
             return
         log.info("disconnected")
         self.connection = None
-        self._cancel_tasks()
-        self.avrcp_started = False
-        self.state.update(phase="ready", peer=None, control=False, status="unknown",
-                          title="", artist="", album="", duration_ms=0, position_ms=0, position_at=0.0)
+        self._end_session()
+        self.state.update(phase="ready", peer=None)
         self.changed()
 
-    async def _after_connect(self, connection: Connection) -> None:
+    async def _after_connect(self, connection: Connection, previous: Connection | None = None) -> None:
+        if previous is not None:
+            # the old device goes first: its AVRCP session must be closed before
+            # the new one can open (Bumble refuses a second)
+            await self._drop(previous)
+            for _ in range(50):
+                if self.avrcp.avctp_protocol is None:
+                    break
+                await asyncio.sleep(0.1)
+            self.avrcp_started = False
         try:
             name = await self.device.request_remote_name(connection)
             if self.state["peer"]:
@@ -316,7 +351,12 @@ class MediaRemote:
                 self.changed()
 
     async def connect_to(self, address: str) -> bool:
-        """Reconnect to a paired phone/PC (it must be nearby with Bluetooth on)."""
+        """Reconnect to a paired phone/PC (it must be nearby with Bluetooth on).
+        One device at a time: a different one connected now is let go first."""
+        if self.connection is not None:
+            if str(self.connection.peer_address).split("/")[0] == address.split("/")[0]:
+                return True
+            await self._drop(self.connection)
         self.state["phase"] = "connecting"
         self.state["message"] = ""
         self.changed()

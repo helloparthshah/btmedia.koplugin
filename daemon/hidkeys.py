@@ -101,6 +101,19 @@ class MediaKeys:
         self.hid.register_get_protocol_cb(lambda: hid.Device.GetSetStatus(data=bytes([1]), status=hid.Device.GetSetReturn.SUCCESS))
         self.hid.register_set_protocol_cb(lambda _m: hid.Device.GetSetStatus(status=hid.Device.GetSetReturn.SUCCESS))
         self.lock = asyncio.Lock()
+        # only the device in use may open the channels (Bumble would adopt
+        # those of any device that connects)
+        self.current = None
+        adopt = self.hid.on_l2cap_channel_open
+
+        def on_open(channel):
+            if self.current is not None and channel.connection is not self.current:
+                log.info("media keys: a channel from another device, closed")
+                asyncio.ensure_future(channel.disconnect())
+                return
+            adopt(channel)
+
+        self.hid.on_l2cap_channel_open = on_open
 
     def _get_report(self, report_id, report_type, buffer_size):
         if report_type == hid.Message.ReportType.INPUT_REPORT:
