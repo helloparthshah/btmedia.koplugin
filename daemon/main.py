@@ -75,8 +75,14 @@ class Service:
         peer = state.get("peer")
         if state.get("phase") == "connected" and peer and peer.get("address"):
             entry = {"address": peer["address"].split("/")[0], "name": peer.get("name") or ""}
+            cls = self.remote.peer_class.get(entry["address"]) if self.remote else None
             old = self.last()
-            if entry["address"] != old.get("address") or (entry["name"] and entry["name"] != old.get("name")):
+            if entry["address"] == old.get("address"):  # keep what's known already
+                entry["name"] = entry["name"] or old.get("name") or ""
+                entry["class"] = cls or old.get("class")
+            else:
+                entry["class"] = cls
+            if entry != {k: old.get(k) for k in entry}:
                 with open(self.last_path, "w") as f:
                     json.dump(entry, f)
 
@@ -109,6 +115,9 @@ class Service:
         device = await self.open_device()
         self.remote = R.MediaRemote(device, on_change=self.on_change, audio=self.args.audio)
         self.remote.configure()
+        last = self.last()
+        if last.get("class"):  # (a reconnect we start doesn't tell us the class)
+            self.remote.peer_class[last["address"]] = last["class"]
         await asyncio.wait_for(device.power_on(), 20)
         await self.remote.start()
         log.info("Bluetooth ready as %s", device.public_address)
@@ -292,7 +301,11 @@ def main() -> int:
     args = p.parse_args()
     handlers = [logging.StreamHandler()]
     if args.log:
-        handlers = [logging.FileHandler(args.log, mode="w")]
+        from logging.handlers import RotatingFileHandler
+        # a fresh log each start, and never more than ~2 MB however long it runs
+        handler = RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=1)
+        handler.doRollover()
+        handlers = [handler]
     logging.basicConfig(level=logging.INFO, handlers=handlers, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     # Bumble logs events it doesn't use (e.g. the phone's power-saving modes) as
     # warnings: noise, not problems

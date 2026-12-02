@@ -21,9 +21,12 @@ log = logging.getLogger("btmedia.hid")
 
 HID_HANDLE = 0x00010004
 
-# One input report (id 1): one bit per Consumer Control key
-KEYS = ["play_pause", "next", "previous", "volume_up", "volume_down", "mute", "stop"]
-USAGES = [0xCD, 0xB5, 0xB6, 0xE9, 0xEA, 0xE2, 0xB7]
+# One input report (id 1, two bytes): one bit per Consumer Control key
+# (play and pause on their own: a phone obeys them whatever it's doing, so a tap
+# on ⏸ always pauses, even if the screen had the state wrong)
+KEYS = ["play_pause", "next", "previous", "volume_up", "volume_down", "mute", "stop", "play", "pause"]
+USAGES = [0xCD, 0xB5, 0xB6, 0xE9, 0xEA, 0xE2, 0xB7, 0xB0, 0xB1]
+REPORT_BYTES = 2
 REPORT_ID = 1
 REPORT_DESCRIPTOR = bytes([
     0x05, 0x0C,        # Usage Page (Consumer)
@@ -37,7 +40,7 @@ REPORT_DESCRIPTOR = bytes([
     *[b for u in USAGES for b in (0x09, u)],  # Usage (each key)
     0x81, 0x02,        #   Input (Data, Variable, Absolute)
     0x75, 0x01,        #   Report Size (1)
-    0x95, 8 - len(USAGES),  # padding to a byte
+    0x95, 8 * REPORT_BYTES - len(USAGES),  # padding to whole bytes
     0x81, 0x03,        #   Input (Constant)
     0xC0,              # End Collection
 ])
@@ -101,7 +104,7 @@ class MediaKeys:
 
     def _get_report(self, report_id, report_type, buffer_size):
         if report_type == hid.Message.ReportType.INPUT_REPORT:
-            return hid.Device.GetSetStatus(data=bytes([0]), status=hid.Device.GetSetReturn.SUCCESS)
+            return hid.Device.GetSetStatus(data=bytes(REPORT_BYTES), status=hid.Device.GetSetReturn.SUCCESS)
         return hid.Device.GetSetStatus(status=hid.Device.GetSetReturn.REPORT_ID_NOT_FOUND)
 
     @staticmethod
@@ -135,7 +138,7 @@ class MediaKeys:
             return False
         bit = 1 << KEYS.index(key)
         async with self.lock:
-            self.hid.send_data(bytes([REPORT_ID, bit]))
+            self.hid.send_data(bytes([REPORT_ID]) + bit.to_bytes(REPORT_BYTES, "little"))
             await asyncio.sleep(0.05)
-            self.hid.send_data(bytes([REPORT_ID, 0]))
+            self.hid.send_data(bytes([REPORT_ID]) + bytes(REPORT_BYTES))
         return True

@@ -114,9 +114,13 @@ class Phone:
         return await self.device.connect(address, transport=PhysicalTransport.BR_EDR)
 
     def on_hid(self, pdu: bytes) -> None:
-        bits = pdu[2] if len(pdu) > 2 else 0
+        bits = int.from_bytes(pdu[2:4], "little")  # (bits as in hidkeys.KEYS)
         if bits & 1:
             self.on_key(KEY.PAUSE if self.playing else KEY.PLAY)
+        if bits & (1 << 7) and not self.playing:
+            self.on_key(KEY.PLAY)
+        if bits & (1 << 8) and self.playing:
+            self.on_key(KEY.PAUSE)
         if bits & 2:
             self.on_key(KEY.FORWARD)
         if bits & 4:

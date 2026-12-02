@@ -33,36 +33,53 @@ KINDLE, PHONE = "F0:F0:F0:F0:F0:01", "F0:F0:F0:F0:F0:02"
 
 class PhoneDelegate(avrcp.Delegate):
     """android: like Android to a device that isn't its audio output: always
-    says "paused" (the position still moves) and ignores keys but PLAY."""
+    says "paused" and ignores AVRCP keys but PLAY. The position it reports is
+    what the player last saved: `saves="live"` for a player that saves as it
+    plays, `"events"` for one that saves only on play/pause/seek."""
 
-    def __init__(self, android=False):
+    def __init__(self, android=False, saves="live"):
         super().__init__(supported_events=[avrcp.EventId.PLAYBACK_STATUS_CHANGED, avrcp.EventId.TRACK_CHANGED])
         self.keys = []
         self.android = android
+        self.saves = saves
         self.status = avrcp.PlayStatus.PLAYING
         self.position, self.since = 0, time.time()
+        self.saved = 0
 
     def set_playing(self, playing):
         self.position = self.now()
         self.since = time.time()
         self.status = avrcp.PlayStatus.PLAYING if playing else avrcp.PlayStatus.PAUSED
+        self.saved = self.position
+
+    def seek(self, ms):
+        self.position, self.since, self.saved = ms, time.time(), ms
 
     def now(self):
         if self.status != avrcp.PlayStatus.PLAYING:
             return self.position
         return self.position + int((time.time() - self.since) * 1000)
 
+    def reported_position(self):
+        return self.now() if self.saves == "live" else self.saved
+
     def reported(self):
         return avrcp.PlayStatus.PAUSED if self.android else self.status
 
     def on_hid(self, pdu):
-        # a SendData input report: header, report id, key bits
-        bits = pdu[2]
-        for i, name in enumerate(["play_pause", "next", "previous", "volume_up", "volume_down"]):
+        # a SendData input report: header, report id, two bytes of key bits
+        bits = int.from_bytes(pdu[2:4], "little")
+        names = ["play_pause", "next", "previous", "volume_up", "volume_down", "mute", "stop", "play", "pause"]
+        for i, name in enumerate(names):
             if bits & (1 << i):
                 self.keys.append("HID " + name)
+                playing = self.status == avrcp.PlayStatus.PLAYING
                 if name == "play_pause":
-                    self.set_playing(self.status != avrcp.PlayStatus.PLAYING)
+                    self.set_playing(not playing)
+                elif name == "play" and not playing:
+                    self.set_playing(True)
+                elif name == "pause" and playing:
+                    self.set_playing(False)
 
     async def on_key_event(self, key, pressed, data):
         if pressed:
@@ -99,7 +116,7 @@ class PhoneProtocol(avrcp.Protocol):
                 return
             d = self.delegate
             self.send_avrcp_response(label, avrcp.avc.ResponseFrame.ResponseCode.IMPLEMENTED_OR_STABLE,
-                                     avrcp.GetPlayStatusResponse(song_length=int(self.track["ms"]), song_position=d.now(),
+                                     avrcp.GetPlayStatusResponse(song_length=int(self.track["ms"]), song_position=d.reported_position(),
                                                                  play_status=d.reported()))
             self.receive_command_state = None
             return
@@ -219,7 +236,7 @@ async def main(audio):
         t0 = time.time()
         await wait_for(lambda: remote.state["title"] == "Spiegel im Spiegel", "silent song change", 4)
         delegate.set_playing(False)
-        await wait_for(lambda: remote.state["status"] == "paused", "silent pause", 4)
+        await wait_for(lambda: remote.state["status"] == "paused", "silent pause", 6)
         print("  silent song change + pause seen in %.1f s" % (time.time() - t0))
         delegate.set_playing(True)
         await wait_for(lambda: remote.state["status"] == "playing", "silent play", 4)
@@ -260,7 +277,78 @@ async def main(audio):
     print("REMOTE TEST PASSED (%d state updates)" % len(states))
 
 
+PHONE_CLASS = 0x5A020C  # Phone / smartphone
+
+
+async def event_saving_phone():
+    """An Android phone whose player saves its position only on play, pause and
+    seek (the position Android reports stands still while it plays)."""
+    PhoneProtocol.drop = 0
+    PhoneProtocol.track = {"title": "Taras", "artist": "Jasmine Sandlas", "album": "", "ms": "166000"}
+    link = LocalLink()
+    kindle = make_device(link, KINDLE, "Kindle Remote")
+    phone = make_device(link, PHONE, "Phone")
+    remote = R.MediaRemote(kindle)
+    remote.configure()
+    await kindle.power_on()
+    await remote.start()
+    delegate = PhoneDelegate(android=True, saves="events")
+    delegate.seek(20000)
+    phone_avrcp = PhoneProtocol(delegate)
+    phone_avrcp.listen(phone)
+    phone_hid = hid.Host(phone)
+    phone_hid.on(phone_hid.EVENT_INTERRUPT_DATA, delegate.on_hid)
+    await phone.power_on()
+    from bumble.keys import PairingKeys
+    await kindle.keystore.update(PHONE, PairingKeys(link_key=PairingKeys.Key(value=bytes(16))))
+    remote.peer_class[PHONE] = PHONE_CLASS  # (Bumble's emulated link sends class 0)
+    await phone.connect(KINDLE, transport=PhysicalTransport.BR_EDR)
+    await wait_for(lambda: remote.state["control"] and remote.keys.ready, "connected with media keys")
+    assert remote.is_phone()
+    await wait_for(lambda: remote.state["title"] == "Taras", "track")
+
+    # it's playing, but nothing says so yet: Play on the Kindle is a Play key,
+    # so the phone keeps playing (a toggle would have paused it)
+    await asyncio.sleep(1.5)
+    assert await remote.command("play_pause") == ""
+    assert delegate.keys[-1] == "HID play" and delegate.status == avrcp.PlayStatus.PLAYING
+    assert remote.state["status"] == "playing"
+
+    # the reported position stands still while playing: no false pause, and
+    # the clock keeps going
+    start = remote.snapshot()["position_ms"]
+    await asyncio.sleep(6)
+    s = remote.snapshot()
+    assert s["status"] == "playing", "standing still isn't a pause with this player"
+    assert 5000 <= s["position_ms"] - start <= 7500, (start, s["position_ms"])
+
+    # paused on the phone: it saves its place, which matches the time played
+    delegate.set_playing(False)
+    await wait_for(lambda: remote.state["status"] == "paused", "pause on the phone", 4)
+    assert abs(remote.snapshot()["position_ms"] - delegate.now()) < 1500, "position follows the pause"
+
+    # a seek on the phone while playing: a new place, still playing
+    assert await remote.command("play_pause") == "" and delegate.keys[-1] == "HID play"
+    await asyncio.sleep(3.5)
+    delegate.seek(100000)
+    await wait_for(lambda: abs(remote.snapshot()["position_ms"] - 100000) < 2000, "seek followed", 4)
+    assert remote.state["status"] == "playing", "a seek isn't a pause"
+
+    # the screen got it wrong (says paused, it's playing): ⏯ sends Play, which
+    # the phone ignores as it's playing already, and the screen is right again
+    remote.state["status"] = "paused"
+    assert await remote.command("play_pause") == ""
+    assert delegate.keys[-1] == "HID play" and delegate.status == avrcp.PlayStatus.PLAYING
+    assert remote.state["status"] == "playing"
+    # ...and ⏸ always pauses
+    assert await remote.command("play_pause") == ""
+    assert delegate.keys[-1] == "HID pause" and delegate.status == avrcp.PlayStatus.PAUSED
+    print("EVENT-SAVING PHONE TEST PASSED")
+
+
 if __name__ == "__main__":
     for audio in (False, True):
         print("as headphones:" if audio else "as a remote control:")
         asyncio.run(main(audio))
+    print("an Android phone whose player saves its place only on events:")
+    asyncio.run(event_saving_phone())

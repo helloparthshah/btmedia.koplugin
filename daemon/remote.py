@@ -161,9 +161,16 @@ class MediaRemote:
         self.keys: MediaKeys | None = None  # HID media keys (remote mode)
         # Android reports "paused" to anything that isn't its audio device:
         # whether the position moves tells us instead
-        self.last_position: tuple[int, float] | None = None
-        self.still_since: float | None = None
+        # The player's position as the phone reports it. Android sends the
+        # value the player last saved, not a live one: some players save it
+        # every second or so while playing, others only on pause/seek/song
+        # change. `ticks` learns which (see _on_position).
+        self.raw: int | None = None
+        self.raw_at = 0.0
+        self.ticks: list[float] = []   # gaps between saves that kept pace with time
+        self.in_a_row = 0
         self.hold_until = 0.0  # shows a pressed play/pause until then
+        self.peer_class: dict[str, int] = {}  # Bluetooth class of device, by address
         self.keys_retry_at = 0.0
         self.state = {
             "phase": "starting",      # starting | ready | connecting | connected | error
@@ -201,10 +208,21 @@ class MediaRemote:
             listener.on(listener.EVENT_CONNECTION, self._on_avdtp_server)
         else:
             self.keys = MediaKeys(d)
+        d.host.on("connection_request", self._on_connection_request)
         self.avrcp.listen(d)
         self.avrcp.on(self.avrcp.EVENT_START, self._on_avrcp_start)
         self.avrcp.on(self.avrcp.EVENT_STOP, self._on_avrcp_stop)
         d.on(d.EVENT_CONNECTION, self._on_connection)
+
+    def _on_connection_request(self, address, class_of_device, _link_type) -> None:
+        if class_of_device:  # (0: not given)
+            self.peer_class[str(address).split("/")[0]] = class_of_device
+
+    def is_phone(self) -> bool:
+        """A phone (class of device: major class 2), as opposed to a computer."""
+        peer = self.state.get("peer") or {}
+        cod = self.peer_class.get((peer.get("address") or "").split("/")[0], 0)
+        return (cod >> 8) & 0x1F == 0x02
 
     async def start(self) -> None:
         """After power_on: wait for a phone/PC (connectable, not discoverable)."""
@@ -402,33 +420,82 @@ class MediaRemote:
             if st.song_length not in (0, 0xFFFFFFFF):
                 self.state["duration_ms"] = st.song_length
             if st.song_position != 0xFFFFFFFF:
-                status = self._infer(status, st.song_position)
-                self.state["position_ms"] = st.song_position
-                self.state["position_at"] = time.time()
+                status = self._on_position(status, st.song_position)
             self.state["status"] = status
         except Exception as e:  # noqa: BLE001
             log.info("play status: %s", e)
 
-    def _infer(self, status: str, position: int) -> str:
-        """As a plain remote, "paused" may be untrue (Android): if the
-        position moved since the last reading, it's playing. Paused only
-        after it stood still for 2 s (one late reading isn't a pause), and a
-        button just pressed wins for 3 s."""
+    def _here(self) -> int:
+        """Where the song is now, by our clock."""
+        s = self.state
+        pos = s["position_ms"]
+        if s["status"] == "playing" and s["position_at"]:
+            pos += int((time.time() - s["position_at"]) * 1000)
+        return min(pos, s["duration_ms"] or 10**12)
+
+    def _set_position(self, ms: int) -> None:
+        self.state["position_ms"], self.state["position_at"] = ms, time.time()
+
+    def _on_position(self, status: str, raw: int) -> str:
+        """Works out playing/paused and the position from what the phone
+        reports, returns the status to show.
+
+        Headphones mode, or a phone that says "playing": believe it.
+        Otherwise (Android to a plain remote always says "paused", and sends
+        the player's last *saved* position):
+          * the saved position moving at the pace of time, twice in a row,
+            marks a player that saves as it plays: playing while it moves,
+            paused once it stops for 2.5 of its usual gaps (3 s at least);
+          * with a player that saves only on events, standing still means
+            nothing; a jump that matches the time played means it was paused
+            on the phone, any other jump is a seek or a new song.
+        Our clock runs on between saves, so the position doesn't snap back to
+        the stale value at every reading."""
         now = time.time()
+        s = self.state
+        changed = raw != self.raw
+        prev, gap = self.raw, now - self.raw_at
+        if changed:
+            # (the jumps, not a player saving its place as it plays)
+            if prev is None or abs(raw - prev - gap * 1000) > 1500:
+                log.info("position %s -> %s ms after %.1f s (said %s)", prev, raw, gap if prev is not None else 0, status)
+            self.raw, self.raw_at = raw, now
         if self.audio or status == "playing":
-            self.last_position = (position, now)
-            self.still_since = None
+            if changed or status != "playing":
+                self._set_position(raw)
             return status
-        last, self.last_position = self.last_position, (position, now)
-        shown = self.state["status"] if self.state["status"] != "unknown" else status
-        if now < self.hold_until or last is None or now - last[1] < 0.7:
+        shown = s["status"] if s["status"] in ("playing", "paused") else status
+        held = now < self.hold_until
+        if changed:
+            if prev is None:  # first reading
+                self._set_position(raw)
+                return shown
+            moved = raw - prev
+            if gap < 0.5:  # two readings close together: nothing to learn
+                self._set_position(raw)
+                return shown
+            in_pace = 0.4 * gap * 1000 <= moved <= gap * 1000 + 2500
+            self.in_a_row = self.in_a_row + 1 if in_pace and gap < 6 else 0
+            if self.in_a_row >= 2:
+                self.ticks = (self.ticks + [gap])[-6:]
+            if held:
+                return shown
+            if self.ticks and self.in_a_row:
+                self._set_position(raw)
+                return "playing"
+            if in_pace and shown == "playing":
+                self._set_position(raw)  # it saved its place: paused on the phone
+                return "paused"
+            # a seek or a new song: keep the state, take the new place
+            self._set_position(raw)
             return shown
-        if position - last[0] >= 300:
-            self.still_since = None
-            return "playing"
-        if self.still_since is None:
-            self.still_since = last[1]
-        return status if now - self.still_since >= 2.0 else shown
+        if held or not self.ticks or shown != "playing":
+            return shown
+        usual = sorted(self.ticks)[len(self.ticks) // 2]
+        if gap > max(3.0, 2.5 * usual):
+            self._set_position(raw + int(min(gap, usual) * 1000))
+            return "paused"
+        return shown
 
     async def _watch_status(self, ready: asyncio.Event) -> None:
         try:
@@ -526,20 +593,28 @@ class MediaRemote:
         return "Unknown command: " + name
 
     async def _hid_command(self, name: str) -> str:
-        key = {"play": "play_pause", "pause": "play_pause"}.get(name, name)
-        if key == "play_pause":
-            # flip what we show now; the position confirms it shortly
-            want = "play" if name == "play" else "pause" if name == "pause" else (
+        want = None
+        if name in ("play_pause", "play", "pause"):
+            want = name if name != "play_pause" else (
                 "pause" if self.state["status"] == "playing" else "play")
-            if (want == "play") == (self.state["status"] == "playing"):
+        if want and self.is_phone():
+            # phones obey Play and Pause on their own: right even when the
+            # state shown was wrong
+            key = want
+        elif want:
+            if (want == "play") == (self.state["status"] == "playing") and name != "play_pause":
                 return ""  # already so (a toggle would undo it)
+            key = "play_pause"
+        else:
+            key = name
         if not await self.keys.press(key):
             return "Unknown command: " + name
-        if key == "play_pause":
+        if want:
+            here = self._here()
             self.state["status"] = "playing" if want == "play" else "paused"
-            self.last_position, self.still_since = None, None
+            self._set_position(here)  # the clock stops or starts from here
             self.hold_until = time.time() + 3
-            self.changed()  # the position polls confirm it
+            self.changed()
         elif key in ("next", "previous"):
             self._spawn(self._after_key(1.0, track=True))
         return ""
