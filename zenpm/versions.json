@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "tag_name": "v1.2.0",
+      "name": "v1.2.0",
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "btmedia.koplugin.zip",
+          "url": "https://github.com/helloparthshah/btmedia.koplugin/releases/download/v1.2.0/btmedia.koplugin.zip",
+          "size": 27604952,
+          "digest": "sha256:f0197472fb89e0cc93e883a45c1c4e5884225a3da2646ff41c12aebd69019c49"
+        }
+      ]
+    },
+    {
       "tag_name": "v1.1.1",
       "name": "v1.1.1",
       "prerelease": false,
