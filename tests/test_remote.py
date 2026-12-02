@@ -441,15 +441,20 @@ async def honest_slow_computer():
     assert await remote.command("next") == ""
     assert time.time() - t < 0.5, "a key doesn't wait for slow answers"
 
-    # paused on the computer: the notification says so at once
+    # paused on the computer while a (slow) question is out: the notification
+    # says so at once, and the late "playing" answer doesn't undo it
+    asked = asyncio.ensure_future(remote._read_play_status())
+    await asyncio.sleep(0.2)
     delegate.set_playing(False)
     t = time.time()
     proto.notify_playback_status_changed(avrcp.PlayStatus.PAUSED)
     await wait_for(lambda: remote.state["status"] == "paused", "pause notified", 3)
     print("  pause shown after %.1f s" % (time.time() - t))
-    await asyncio.sleep(3)  # (the late answer may correct the place a little)
+    await asyncio.sleep(3)
+    assert asked.done() and remote.state["status"] == "paused", "a late answer didn't undo the pause"
+    # the next (slow) answer puts the place right
+    await wait_for(lambda: abs(remote.snapshot()["position_ms"] - delegate.now()) < 1000, "place corrected", 6)
     here = remote.snapshot()["position_ms"]
-    assert abs(here - delegate.now()) < 1000, (here, delegate.now())
     await asyncio.sleep(2)
     assert remote.snapshot()["position_ms"] == here, "the clock stops while paused"
     delegate.set_playing(True)

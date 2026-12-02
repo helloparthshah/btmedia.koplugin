@@ -174,6 +174,7 @@ class MediaRemote:
         # to a plain remote): it gets notifications and slow polls instead
         self.honest = False
         self.notified: set[str] = set()  # the notifications it does send
+        self.news = 0  # counts play/pause changes we heard of or made
         self.peer_class: dict[str, int] = {}  # Bluetooth class of device, by address
         self.keys_retry_at = 0.0
         self.state = {
@@ -465,8 +466,14 @@ class MediaRemote:
         self.changed()
 
     async def _read_play_status(self) -> None:
+        asked = self.news
         try:
             st = await self._ask(self.avrcp.get_play_status)
+            if self.news != asked:
+                # a play/pause came in while we waited (slow answerers like
+                # Windows): this answer is older than that, don't let it undo it
+                log.info("play status answer older than the last change: ignored")
+                return
             status = PLAY_STATUS.get(st.play_status, "unknown")
             if st.song_length not in (0, 0xFFFFFFFF):
                 self.state["duration_ms"] = st.song_length
@@ -560,9 +567,11 @@ class MediaRemote:
                 if new != self.state["status"] and (self.audio or self.honest):
                     self._set_position(self._here())  # the clock stops or starts here
                     self.state["status"] = new
+                    self.news += 1
                     self.changed()
-                await self._read_play_status()  # (and where it is)
-                self.changed()
+                # (and where it is) without waiting: the loop has to subscribe
+                # again at once, or the next change would go unheard
+                self._spawn(self._read_and_show())
         except Exception as e:  # noqa: BLE001
             log.info("status notifications ended: %s", e)
 
@@ -574,9 +583,13 @@ class MediaRemote:
                 if first:  # the first answer is the current track, already read
                     first = False
                     continue
-                await self._refresh()
+                self._spawn(self._refresh())  # (not waiting: see _watch_status)
         except Exception as e:  # noqa: BLE001
             log.info("track notifications ended: %s", e)
+
+    async def _read_and_show(self) -> None:
+        await self._read_play_status()
+        self.changed()
 
     async def _watch_position(self, ready: asyncio.Event) -> None:
         try:
@@ -694,6 +707,7 @@ class MediaRemote:
         if want:
             here = self._here()
             self.state["status"] = "playing" if want == "play" else "paused"
+            self.news += 1
             self._set_position(here)  # the clock stops or starts from here
             self.hold_until = time.time() + 3
             self.changed()
